@@ -148,6 +148,23 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  ci:
+    name: CI passed
+    if: always()
+    needs: [check, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require checks and all package targets
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          if [[ "$CHECK_RESULT" != success || "$PACKAGE_RESULT" != success ]]; then
+            echo "Checks: $CHECK_RESULT; packages: $PACKAGE_RESULT" >&2
+            exit 1
+          fi
+
   release:
     name: Publish GitHub release
     needs: [check, package]

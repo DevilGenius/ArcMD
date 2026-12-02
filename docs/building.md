@@ -68,8 +68,12 @@ The packaging helper explicitly rejects that target until MyGo implements
 it; CI does not publish an unusable 32-bit installer.
 
 Download `packages-<platform>-<architecture>` from the run's **Artifacts**
-section (retained for 14 days). Each includes SHA-256 checksums. macOS
-packages use ad-hoc signing and are not notarized; Windows packages are
+section (retained for 14 days). Each includes SHA-256 checksums. The final
+**CI passed** check requires both the checks job and every package target to
+succeed. Use it as the required status check on `main`, including when running
+CI in a fork. Branch and pull-request runs do not publish a release.
+
+macOS packages use ad-hoc signing and are not notarized; Windows packages are
 unsigned. Operating-system code signing and notarization require separate
 certificates; they are independent of the update signing key below.
 
