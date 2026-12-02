@@ -519,6 +519,32 @@ func TestAccentsBarsGroupBracesBoxedNotAndXArrows(t *testing.T) {
 	}
 }
 
+func TestOMMLPreservesStackedLabelsAndModulo(t *testing.T) {
+	omml, dom := mustOMML(t, `\overbracket{x}^{a}_i + \underbracket{y}_{b}^j + \overset{\text{def}}{=} + \underset{\text{con}}{z} + \stackrel{r}{\sim} + \prod_{\substack{p\le A\\p\mid x}} p`, true)
+	for tag, want := range map[string]int{"groupChr": 2, "limUpp": 3, "limLow": 2, "sSub": 1, "sSup": 1, "eqArr": 1} {
+		if got := len(dom.findAll(tag)); got != want {
+			t.Fatalf("expected %d <m:%s>, got %d: %s", want, tag, got, omml)
+		}
+	}
+	for _, token := range []string{`m:val="⎴"`, `m:val="⎵"`, `>def</m:t>`, `>con</m:t>`, `>≤</m:t>`, `>∣</m:t>`} {
+		if !strings.Contains(omml, token) {
+			t.Fatalf("missing %q: %s", token, omml)
+		}
+	}
+
+	omml, dom = mustOMML(t, `a \mod p^2 + b \bmod q + c \pmod{r} + d \pod{s}`, true)
+	if strings.Count(omml, `>mod</m:t>`) != 3 || len(dom.findAll("d")) != 2 || len(dom.findAll("sSup")) != 1 {
+		t.Fatalf("expected three mod operators, two parenthesized arguments, and a scripted p: %s", omml)
+	}
+
+	omml, _ = mustOMML(t, `\overleftarrow{x} + \underleftrightarrow{y} + \left\|z\right\|`, true)
+	for _, token := range []string{"m:val=\"\u20d6\"", "m:val=\"\u034d\"", `<m:begChr m:val="‖"/><m:endChr m:val="‖"/>`} {
+		if !strings.Contains(omml, token) {
+			t.Fatalf("missing %q: %s", token, omml)
+		}
+	}
+}
+
 func TestDelimitersMatricesAndRaggedPadding(t *testing.T) {
 	// \left ... \right including empty '.' delimiter and XML-escaped angle brackets
 	delOMML, delDOM := mustOMML(t, `\left( \frac{1}{2} \right) + \left. \frac{dy}{dx} \right|_{x=0} + \left\{ x \right. + \left< u, v \right>`, true)
