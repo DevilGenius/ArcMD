@@ -180,7 +180,7 @@ func (a *App) replaceEverywhere() {
 			failed++
 			continue
 		}
-		d := openDocument(sp, h.Path, before, false)
+		d := a.openDoc(sp, h.Path, before, false)
 		if d.loadErr != nil {
 			continue
 		}
@@ -265,18 +265,17 @@ func (a *App) replaceView(c *ui.Context) {
 	if !r.open {
 		return
 	}
-	t := c.Theme()
 	w, h := c.Size()
-	ui.Modal(c.Key("replace-all"), &r.open, func() {
+	a.spaceModal(c, "replace-all", &r.open, func(t *ui.Theme) {
 		ui.Column(c.Key("replace-body")).Size(min(620, w-t.Space(20)), min(520, h-t.Space(20))).Gap(12).Children(func() {
 			ui.Text(c, i18n.T("在所有文档中查找和替换")).FontSize(16).FontWeight(600)
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, i18n.T("查找")).Width(36).TextColor(t.TextMuted)
-				ui.TextInput(c.Key("replace-find"), &r.find).Grow(1).AutoFocus().Placeholder(i18n.T("要查找的文字（不区分大小写）")).Label(i18n.T("查找"))
+				a.textInput(c.Key("replace-find"), &r.find).Grow(1).AutoFocus().Placeholder(i18n.T("要查找的文字（不区分大小写）")).Label(i18n.T("查找"))
 			})
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, i18n.T("替换")).Width(36).TextColor(t.TextMuted)
-				ui.TextInput(c.Key("replace-with"), &r.with).Grow(1).Placeholder(i18n.T("替换为（留空即删除）")).Label(i18n.T("替换为"))
+				a.textInput(c.Key("replace-with"), &r.with).Grow(1).Placeholder(i18n.T("替换为（留空即删除）")).Label(i18n.T("替换为"))
 			})
 			scope := 0
 			if r.everywhere {
@@ -311,10 +310,10 @@ func (a *App) replaceView(c *ui.Context) {
 					summary = fmt.Sprintf(i18n.T("%d 篇文档，共 %d 处"), len(hits), total)
 				}
 				ui.Text(c, summary).FontSize(12).TextColor(t.TextMuted).Grow(1)
-				if ui.Button(c.Key("replace-cancel"), i18n.T("取消")).Clicked() {
+				if a.button(c, "replace-cancel", i18n.T("取消"), sbtnSecondary, false).Clicked() {
 					r.open = false
 				}
-				if ui.PrimaryButton(c.Key("replace-go"), i18n.T("全部替换")).Disabled(len(hits) == 0).Clicked() {
+				if a.button(c, "replace-go", i18n.T("全部替换"), sbtnPrimary, len(hits) == 0).Clicked() {
 					a.replaceEverywhere()
 				}
 			})

@@ -4,8 +4,18 @@ import (
 	"maps"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/wiki"
 	"github.com/egoist/mygo/ui"
 )
+
+// TagPaletteSize is the number of harmonious badge slots derived from a space's theme.
+const TagPaletteSize = 6
+
+// TagBadge holds the three @uiarc/badge layers (soft surface tint, deepened/pastel
+// foreground label, and leading dot mark) plus its hover fill.
+type TagBadge struct {
+	Fill, HoverFill, Text, Dot ui.Color
+}
 
 // Page holds the colors of the page beyond ui.Theme. The page's look and
 // metrics follow a Feishu-style theme. ArcMD's app passes them from internal/app/theme.go; a zero Page is derived from the
@@ -39,6 +49,10 @@ type Page struct {
 	OnMarker ui.Color
 	// Popover is the fill of menus and floating bars.
 	Popover ui.Color
+	// MenuAccent fills the highlighted row of every menu, so menus on the
+	// page match the host's menus; zero is Marker. White text must read
+	// on it. It does not change the layout, so samePage leaves it out.
+	MenuAccent ui.Color
 	// Tints color the slash menu's row icons by block family: blue,
 	// indigo, green, orange, teal, yellow, wathet.
 	Tints map[string]ui.Color
@@ -47,17 +61,19 @@ type Page struct {
 	TextColors, Highlights map[string]ui.Color
 	// CellFills show the names of a cell's Background.
 	CellFills map[string]ui.Color
-	// TagFill is the fill behind a #tag.
+	// TagFill is the fill behind a #tag; Tags holds the space-harmonized badge slots.
 	TagFill ui.Color
+	Tags    [TagPaletteSize]TagBadge
 	// Scrim is the fill behind words over a picture, as the cover's hint
 	// while it is repositioned, and OnScrim their color.
 	Scrim, OnScrim ui.Color
 	ImageShadow    ui.Color
-	// MathBorder and MathShadow belong to the source panel and live preview.
+	// MathBorder outlines formula blocks; MathShadow belongs to the source panel.
 	MathBorder, MathShadow ui.Color
 	// Covers are the two colors, top-left to bottom-right, of each of
 	// document.CoverGradients.
 	Covers     map[string][2]ui.Color
+	CodeCard   CodeCardStyle
 	Tokens     CodeTokens
 	Callouts   map[string]Callout
 	Whiteboard WhiteboardStyle
@@ -73,6 +89,8 @@ type Page struct {
 	TableHeaderText   ui.Color
 	TableStripe       ui.Color
 	HighlightDefault  ui.Color
+	InlineTexFill     ui.Color
+	TexBlockFill      ui.Color
 }
 
 // WhiteboardStyle holds the Excalidraw-inspired light/dark adaptive design
@@ -96,9 +114,36 @@ type WhiteboardStyle struct {
 	Fills        map[string]ui.Color
 }
 
+// CodeCardStyle holds the ray.so-inspired window card, header chrome, dot,
+// pill, and gutter design tokens for code blocks.
+type CodeCardStyle struct {
+	Shadow         ui.Color // Soft outer elevation shadow (1px Y offset)
+	InnerRim       ui.Color // 1px crisp inner top/perimeter glass highlight
+	BorderHover    ui.Color // Tactile card border lift on hover (replaces loud full-blue border)
+	HeaderFill     ui.Color // Dedicated window header bar background
+	HeaderDivider  ui.Color // 1px bottom hairline divider under header bar
+	HeaderInk      ui.Color // Header language pill & control text at rest
+	HeaderMuted    ui.Color // Fold chevron, line-count badge & folded 1-line preview muted ink
+	PillFill       ui.Color // Subtle pill fill at rest
+	PillHover      ui.Color // Header/footer pill hover fill
+	ActivePillFill ui.Color // Active toggle pill fill (e.g. Wrap ON)
+	ActivePillInk  ui.Color // Active toggle pill text/icon ink
+	BadgeFill      ui.Color // Folded "N 行" pill badge fill
+	CopiedFill     ui.Color // "已复制" feedback pill fill
+	CopiedInk      ui.Color // "已复制" checkmark & label ink
+	DotRest        ui.Color // Monochrome traffic-light dot fill at rest
+	DotClose       ui.Color // Hover macOS coral (#FF5F56)
+	DotMinimize    ui.Color // Hover macOS amber (#FFBD2E)
+	DotExpand      ui.Color // Hover macOS emerald (#27C93F)
+	DotRim         ui.Color // 1px subtle border on traffic-light dots
+	LineNumber     ui.Color // Right-aligned gutter line-number ink
+	PreviewHover   ui.Color // Subtle hover fill on folded preview strip
+}
+
 // CodeTokens color the tokens of a code block.
 type CodeTokens struct {
 	Comment, Keyword, String, Number, Type, Function ui.Color
+	Constant, Decorator, Operator                    ui.Color
 }
 
 // Callout is the look of a callout's tone.
@@ -145,6 +190,12 @@ func pageOf(p Page, t *ui.Theme) Page {
 	set(&p.FindMatch, t.Warning.Alpha(.25))
 	set(&p.FindCurrent, t.Warning.Alpha(.6))
 	set(&p.TagFill, t.Accent.Alpha(.1))
+	if p.Tags == ([TagPaletteSize]TagBadge{}) {
+		fb := TagBadge{Fill: p.TagFill, HoverFill: t.Accent.Alpha(.16), Text: t.Accent, Dot: t.Accent}
+		for i := range p.Tags {
+			p.Tags[i] = fb
+		}
+	}
 	set(&p.Scrim, ui.RGBA(0, 0, 0, .45))
 	set(&p.OnScrim, ui.RGBA(255, 255, 255, 1))
 	if p.Covers == nil {
@@ -154,11 +205,58 @@ func pageOf(p Page, t *ui.Theme) Page {
 		}
 	}
 	set(&p.Tokens.Comment, t.TextMuted)
-	set(&p.Tokens.Keyword, t.Accent)
+	set(&p.Tokens.Keyword, t.Danger)
 	set(&p.Tokens.String, t.Success)
 	set(&p.Tokens.Number, t.Warning)
 	set(&p.Tokens.Type, t.Accent)
-	set(&p.Tokens.Function, t.Text)
+	set(&p.Tokens.Function, t.Accent.Mix(t.Danger, 0.35))
+	set(&p.Tokens.Constant, t.Warning.Mix(t.Danger, 0.35))
+	set(&p.Tokens.Decorator, t.Danger.Mix(t.Accent, 0.45))
+	set(&p.Tokens.Operator, t.TextMuted.Mix(t.Text, 0.45))
+
+	cc := &p.CodeCard
+	if t.Dark {
+		set(&cc.Shadow, ui.RGBA(0, 0, 0, .26))
+		set(&cc.InnerRim, ui.RGBA(255, 255, 255, .06))
+		set(&cc.BorderHover, p.CodeBorder.Mix(ui.RGBA(255, 255, 255, 1), .18))
+		set(&cc.HeaderFill, p.CodeFill.Mix(ui.RGBA(255, 255, 255, 1), .035))
+		set(&cc.HeaderDivider, p.CodeBorder)
+		set(&cc.HeaderInk, p.CodeText.Alpha(.84))
+		set(&cc.HeaderMuted, p.CodeText.Alpha(.58))
+		set(&cc.PillFill, ui.RGBA(255, 255, 255, .04))
+		set(&cc.PillHover, ui.RGBA(255, 255, 255, .08))
+		set(&cc.ActivePillFill, t.Accent.Alpha(.18))
+		set(&cc.ActivePillInk, t.Accent)
+		set(&cc.BadgeFill, ui.RGBA(255, 255, 255, .07))
+		set(&cc.CopiedFill, t.Success.Alpha(.16))
+		set(&cc.CopiedInk, t.Success)
+		set(&cc.DotRest, p.CodeBorder.Mix(ui.RGBA(255, 255, 255, 1), .12))
+		set(&cc.DotRim, ui.RGBA(255, 255, 255, .10))
+		set(&cc.LineNumber, p.CodeText.Alpha(.38))
+		set(&cc.PreviewHover, ui.RGBA(255, 255, 255, .04))
+	} else {
+		set(&cc.Shadow, ui.RGBA(0, 0, 0, .05))
+		set(&cc.InnerRim, ui.RGBA(255, 255, 255, .80))
+		set(&cc.BorderHover, p.CodeBorder.Mix(p.CodeText, .22))
+		set(&cc.HeaderFill, p.CodeFill.Mix(ui.RGBA(0, 0, 0, 1), .032))
+		set(&cc.HeaderDivider, p.CodeBorder)
+		set(&cc.HeaderInk, p.CodeText.Alpha(.78))
+		set(&cc.HeaderMuted, p.CodeText.Alpha(.55))
+		set(&cc.PillFill, p.CodeText.Alpha(.035))
+		set(&cc.PillHover, p.CodeText.Alpha(.07))
+		set(&cc.ActivePillFill, t.Accent.Alpha(.12))
+		set(&cc.ActivePillInk, t.Accent)
+		set(&cc.BadgeFill, p.CodeText.Alpha(.055))
+		set(&cc.CopiedFill, t.Success.Alpha(.12))
+		set(&cc.CopiedInk, t.Success)
+		set(&cc.DotRest, p.CodeBorder.Mix(p.CodeText, .14))
+		set(&cc.DotRim, ui.RGBA(0, 0, 0, .08))
+		set(&cc.LineNumber, p.CodeText.Alpha(.42))
+		set(&cc.PreviewHover, p.CodeText.Alpha(.035))
+	}
+	set(&cc.DotClose, t.Danger)
+	set(&cc.DotMinimize, t.Warning)
+	set(&cc.DotExpand, t.Success)
 	if p.TextColors == nil {
 		p.TextColors = map[string]ui.Color{"gray": t.TextMuted, "red": t.Danger, "orange": t.Warning, "yellow": t.Warning, "green": t.Success, "blue": t.Accent, "purple": t.Accent}
 	}
@@ -261,11 +359,14 @@ func samePage(a, b Page) bool {
 		a.OnMarker == b.OnMarker &&
 		a.Popover == b.Popover &&
 		a.TagFill == b.TagFill &&
+		a.Tags == b.Tags &&
 		a.Scrim == b.Scrim &&
 		a.OnScrim == b.OnScrim &&
 		a.ImageShadow == b.ImageShadow &&
 		a.MathBorder == b.MathBorder &&
 		a.MathShadow == b.MathShadow &&
+		a.InlineTexFill == b.InlineTexFill &&
+		a.TexBlockFill == b.TexBlockFill &&
 		a.BoldWeight == b.BoldWeight &&
 		a.HeadingWeight == b.HeadingWeight &&
 		a.TableAlign == b.TableAlign &&
@@ -276,6 +377,7 @@ func samePage(a, b Page) bool {
 		a.TableHeaderText == b.TableHeaderText &&
 		a.TableStripe == b.TableStripe &&
 		a.HighlightDefault == b.HighlightDefault &&
+		a.CodeCard == b.CodeCard &&
 		a.Tokens == b.Tokens &&
 		maps.Equal(a.Tints, b.Tints) &&
 		maps.Equal(a.TextColors, b.TextColors) &&
@@ -305,6 +407,24 @@ func sameWhiteboardStyle(a, b WhiteboardStyle) bool {
 		maps.Equal(a.Fills, b.Fills)
 }
 
+// TagBadge returns the badge palette entry for tag name, falling back to the
+// theme accent when Tags was left unset.
+func (p Page) TagBadge(name string, t *ui.Theme) TagBadge {
+	b := p.Tags[wiki.TagSlot(name, TagPaletteSize)]
+	if b != (TagBadge{}) {
+		return b
+	}
+	fill := p.TagFill
+	if fill == (ui.Color{}) && t != nil {
+		fill = t.Accent.Alpha(.1)
+	}
+	var acc ui.Color
+	if t != nil {
+		acc = t.Accent
+	}
+	return TagBadge{Fill: fill, HoverFill: acc.Alpha(.16), Text: acc, Dot: acc}
+}
+
 func clonePage(p Page) Page {
 	p.Tints = maps.Clone(p.Tints)
 	p.TextColors = maps.Clone(p.TextColors)
@@ -324,11 +444,13 @@ func (e *Editor) boldWeight() int {
 	return 600
 }
 
-func (e *Editor) headingWeight() int {
-	if e.page.HeadingWeight > 0 {
-		return e.page.HeadingWeight
+// HeadingFontWeight defaults to the regular face across scripts. A medium weight
+// can resolve to semibold for Latin and regular for the CJK fallback font.
+func (p *Page) HeadingFontWeight() int {
+	if p.HeadingWeight > 0 {
+		return p.HeadingWeight
 	}
-	return 500
+	return 400
 }
 
 func (e *Editor) tableHeaderWeight() int {

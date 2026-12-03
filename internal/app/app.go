@@ -15,6 +15,8 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,7 +38,7 @@ import (
 )
 
 // Version is ArcMD's version, which plugins' engines are checked against.
-const Version = "0.5.2"
+const Version = "0.6.0"
 
 // Config says where ArcMD keeps its files.
 type Config struct {
@@ -48,6 +50,10 @@ type Config struct {
 	// (~/Documents/ArcMD). On startup, non-external spaces still rooted inside
 	// it are migrated into DocumentsDir.
 	LegacyDocumentsDir string
+	// StartupGuard, when true, writes a sentinel while restoring startup
+	// documents and clears it once the first frame completes so a crash during
+	// restore does not trap subsequent launches in a crash loop.
+	StartupGuard bool
 }
 
 // DefaultConfig returns the user's usual places: the system's
@@ -74,6 +80,7 @@ type place struct{ space, rel string }
 // spaceSession keeps each space's last editor and sidebar scroll position
 // while the window is open. The Markdown file remains authoritative.
 type spaceSession struct {
+	morphDrafts [homeActCount]homeMorphDraft
 	// doc is the document the space showed when it was left: its own, or
 	// a favorite of another space, which it shows again on coming back.
 	doc           *document
@@ -90,6 +97,7 @@ type App struct {
 	bookmarkGen uint64
 
 	cfg                 Config
+	startupPending      string
 	win                 *mygo.Window
 	testCaptionWindow   captionWindow
 	quitting            bool
@@ -112,6 +120,10 @@ type App struct {
 	doc             *document
 	movingDoc       *document
 	wbCache         map[string]cachedWhiteboard
+	noteCache       map[string]cachedNoteSource
+	noteResolved    map[noteResolveKey]resolvedNoteTarget
+	noteRevision    uint64
+	noteCacheClock  uint64
 	wbOrder         []string
 	wbLib           whiteboardLibState
 	pdfCache        map[string]cachedPDFDoc
@@ -181,6 +193,7 @@ type App struct {
 
 	palette  palette
 	newModal newModalState
+	home     spaceHomeState
 	// qa is the panel of questions about the space (qa.go).
 	qa qaState
 	// pager is the strip of spaces the sidebar pages along (spaceswitch.go),
@@ -215,6 +228,7 @@ type App struct {
 	fileDrop     fileDropState
 	newDocPulse  time.Time
 	favDrop      *favDrop
+	favStripOver bool
 	// preview is the card a folder or a document shows when the pointer
 	// rests on it (preview.go).
 	preview preview
@@ -224,12 +238,15 @@ type App struct {
 	// settingsOpen shows the settings window on settingsTab.
 	settingsOpen    bool
 	settingsTab     string
+	shortcutQuery   string
+	moreMenuOpen    bool
 	codeMaxHBuf     string
 	imageMaxHBuf    string
 	codeMaxHSynced  float32
 	imageMaxHSynced float32
 	toolbarModal    customToolbarModal
 	styleCfg        styleConfigState
+	tagBadgeCache   tagBadgeCacheState
 	// look is the window's look this frame, the two spaces either side
 	// mixed while paging; docTheme the system's theme the document's card
 	// keeps. paperDark is the active space's light or dark, which the
@@ -255,8 +272,11 @@ type App struct {
 	// tagRename is the window renaming a #tag everywhere (tags.go).
 	tagRename tagRename
 	// systemLanguage is the language the system prefers of those the
-	// interface is written in.
-	systemLanguage string
+	// interface is written in; systemLanguages are the raw OS preferences
+	// and setLocale synchronizes MyGo's built-in controls and menus.
+	systemLanguage  string
+	systemLanguages []string
+	setLocale       func(string)
 	// windows are the documents shown in windows of their own
 	// (windows.go); newWindow, when set, makes them in tests.
 	windows   []*docWindow
@@ -291,8 +311,14 @@ type App struct {
 	bin        trashbin.Bin
 	// printFile, when set, takes the PDF to print in place of the system's
 	// viewer: tests answer it.
-	pdfExport *pdfExport
-	printFile func(path string)
+	services            ui.Services
+	pdfExport           *pdfExport
+	imgExport           *imgExport
+	docxExport          *docxExport
+	writeImageClip      func(data []byte) error
+	longImageMaxPartPx  int
+	longImageBandHeight int
+	printFile           func(path string)
 	// trashFile, when set, moves a file to the trash in place of the
 	// system: tests answer it.
 	trashFile func(path string) error
@@ -379,6 +405,9 @@ func New(cfg Config) (*App, error) {
 	if p := a.searchCachePath(); p != "" {
 		if ix, err := search.LoadCache(p); err == nil {
 			a.search.index = ix
+			// Loading hands the decoder many short-lived string buffers;
+			// return them before the window starts allocating.
+			debug.FreeOSMemory()
 		}
 	}
 	if sp := st.Get(space.ExternalID); sp != nil {
@@ -397,20 +426,52 @@ func New(cfg Config) (*App, error) {
 	a.initPlugins()
 	a.reloadPlugins()
 	a.syncTree()
-	if sp := a.state.ActiveSpace(); sp != nil {
-		if sp.Split != nil && sp.Split.Shown && len(sp.Split.Panes) >= 2 && len(sp.Split.Panes) <= splitLimit {
-			a.restoreSplits()
-			if a.split == nil && sp.LastOpen != "" {
-				a.open(sp.LastOpen)
+	skipRestore := false
+	if guard := a.startupGuardPath(); guard != "" {
+		if _, err := os.Stat(guard); err == nil {
+			_ = os.Remove(guard)
+			skipRestore = true
+			if sp := a.state.ActiveSpace(); sp != nil {
+				changed := false
+				if sp.LastOpen != "" {
+					sp.LastOpen = ""
+					changed = true
+				}
+				if sp.Split != nil {
+					sp.Split = nil
+					changed = true
+				}
+				if changed {
+					a.saveState()
+				}
+			}
+			a.notifyDeferred("上次启动时恢复文档发生异常，已跳过自动恢复。")
+		}
+	}
+	if !skipRestore {
+		if sp := a.state.ActiveSpace(); sp != nil {
+			hasSavedSplit := sp.Split != nil && len(sp.Split.Panes) >= 2 && len(sp.Split.Panes) <= splitLimit
+			if guard := a.startupGuardPath(); guard != "" && (sp.LastOpen != "" || hasSavedSplit) {
+				if err := os.MkdirAll(cfg.ConfigDir, 0o700); err == nil {
+					if err := os.WriteFile(guard, []byte(sp.LastOpen), 0o600); err == nil {
+						a.startupPending = guard
+					}
+				}
+			}
+			if hasSavedSplit && sp.Split.Shown {
+				a.restoreSplits()
+				if a.split == nil && sp.LastOpen != "" {
+					a.open(sp.LastOpen)
+				}
+			} else {
+				if sp.LastOpen != "" {
+					a.open(sp.LastOpen)
+				}
+				a.restoreSplits()
 			}
 		} else {
-			if sp.LastOpen != "" {
-				a.open(sp.LastOpen)
-			}
 			a.restoreSplits()
 		}
-	} else {
-		a.restoreSplits()
 	}
 	// The tour shows until it was seen once. Preferences that cannot be
 	// saved could not remember that, and would show it at every launch.
@@ -427,6 +488,11 @@ func (a *App) firstRun() error {
 		return err
 	}
 	sp := a.state.Add("Personal", root)
+	if sp.Theme != nil {
+		sp.Theme.TimeGradient = true
+		sp.Theme.Intensity = 1
+		sp.Theme.Noise = 1
+	}
 	if docs, _ := vault.List(root); len(docs) == 0 {
 		if err := vault.Write(root, "Welcome.md", welcome); err != nil {
 			return err
@@ -452,9 +518,12 @@ func AcquireSingleInstance(cfg Config) bool {
 // Run opens the window and runs the app until it quits.
 func (a *App) Run() error {
 	mygo.App.SetPath(mygo.PathUserData, a.cfg.ConfigDir)
+	// MyGo reopens crash.log in PathLogs when a packaged app starts.
+	mygo.App.SetPath(mygo.PathLogs, a.cfg.ConfigDir)
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
+	a.styleCfg.portablePath = discoverPortableStylePathFor(a.cfg)
 	var pending []string
 	if !mygo.App.IsPackaged() {
 		wd, _ := os.Getwd()
@@ -503,9 +572,14 @@ func (a *App) Run() error {
 		a.showMainWindow()
 	})
 	mygo.App.SetLanguages(i18n.Languages...)
-	a.systemLanguage = i18n.Pick(mygo.App.PreferredLanguages())
+	a.systemLanguages = mygo.App.PreferredLanguages()
+	a.systemLanguage = i18n.Pick(a.systemLanguages)
 	a.applyLanguage()
 	mygo.App.WhenReady(func() {
+		a.setLocale = mygo.App.SetLocale
+		a.systemLanguages = mygo.App.PreferredLanguages()
+		a.systemLanguage = i18n.Pick(a.systemLanguages)
+		a.applyLanguage()
 		windowItems := []*mygo.MenuItem{
 			{Role: mygo.RoleMinimize},
 			{Role: mygo.RoleZoom},
@@ -592,8 +666,26 @@ func (a *App) Run() error {
 		})
 	})
 	err := mygo.App.Run()
+	a.clearStartupGuard()
 	a.stopAgentIPC()
 	return err
+}
+
+func (a *App) startupGuardPath() string {
+	if !a.cfg.StartupGuard || a.cfg.ConfigDir == "" {
+		return ""
+	}
+	return filepath.Join(a.cfg.ConfigDir, "startup.pending")
+}
+
+// clearStartupGuard removes the startup restoration sentinel once the first
+// frame (or a clean shutdown) has completed without panicking.
+func (a *App) clearStartupGuard() {
+	if a.startupPending == "" {
+		return
+	}
+	_ = os.Remove(a.startupPending)
+	a.startupPending = ""
 }
 
 type mainWindow interface {
@@ -654,6 +746,8 @@ func (a *App) closeMain(w mainWindow, goos string) bool {
 		return false
 	}
 	a.cancelPDF()
+	a.cancelLongImage()
+	a.cancelDOCX()
 	a.clearDBThumbCache("")
 	a.stopAgentIPC()
 	a.closePlugins()
@@ -827,6 +921,11 @@ func (a *App) retireClosedDocuments(candidates ...*document) {
 	for _, d := range a.residentDocuments() {
 		resident[d] = true
 	}
+	for _, cached := range a.noteCache {
+		if cached.resource != nil {
+			resident[cached.resource] = true
+		}
+	}
 	if a.movingDoc != nil {
 		resident[a.movingDoc] = true
 	}
@@ -864,16 +963,10 @@ func (a *App) retireClosedDocuments(candidates ...*document) {
 			a.imgResolved = compact
 		}
 	}
-	if a.search.hitsKey.doc != nil && !resident[a.search.hitsKey.doc] {
-		a.search.hitsKey = hitsKey{}
-		a.search.hits = nil
-	}
-	if len(a.search.liveDocs) > 0 {
-		for d := range a.search.liveDocs {
-			if !resident[d] {
-				delete(a.search.liveDocs, d)
-				a.search.overlayReady = false
-			}
+	for d := range a.search.liveDocs {
+		if !resident[d] {
+			a.search.invalidateOverlay()
+			break
 		}
 	}
 }
@@ -892,7 +985,7 @@ func (a *App) imageResourceFor(d *document, url string) editor.ImageResource {
 	key := imageKey{doc: d, url: url}
 	res, ok := a.imgResolved[key]
 	if !ok {
-		full, err := d.localImage(url)
+		full, err := d.displayImage(url)
 		res = resolvedImage{full: full, err: err}
 		if a.documentContext > 0 || a.isResidentDocument(d) {
 			if a.imgResolved == nil {
@@ -911,9 +1004,58 @@ func (a *App) imageResourceFor(d *document, url string) editor.ImageResource {
 	return d.imageResourceFrom(res.full, url, a.asyncPost())
 }
 
+func (a *App) probeImageResourceFor(d *document, url string) editor.ImageResource {
+	if d == nil || d.closed.Load() {
+		return editor.ImageResource{}
+	}
+	if isRemoteImageURL(url) {
+		if cachePath := a.remoteImageCachePath(url); cachePath != "" {
+			if info, err := os.Stat(cachePath); err == nil && info.Mode().IsRegular() {
+				out := d.probeImageFrom(cachePath, url)
+				out.Local = false
+				return out
+			}
+		}
+		a.remoteImages.mu.Lock()
+		failed := a.remoteImages.failed[url]
+		loading := a.remoteImages.loading[url]
+		a.remoteImages.mu.Unlock()
+		if failed || a.asyncPost() == nil {
+			return editor.ImageResource{Problem: editor.ImageRemote}
+		}
+		if loading {
+			return editor.ImageResource{Loading: true}
+		}
+		return editor.ImageResource{Deferred: true}
+	}
+	key := imageKey{doc: d, url: url}
+	res, ok := a.imgResolved[key]
+	if !ok {
+		full, err := d.displayImage(url)
+		res = resolvedImage{full: full, err: err}
+		if a.documentContext > 0 || a.isResidentDocument(d) {
+			if a.imgResolved == nil {
+				a.imgResolved = map[imageKey]resolvedImage{}
+			}
+			a.imgResolved[key] = res
+		}
+	}
+	if res.err != nil {
+		problem := editor.ImageInvalid
+		if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
+			problem = editor.ImageRemote
+		}
+		return editor.ImageResource{Problem: problem}
+	}
+	return d.probeImageFrom(res.full, url)
+}
+
 // invalidateResolvedImages drops the cached picture resolutions, as after a
 // file or folder of the space changed.
-func (a *App) invalidateResolvedImages() { a.imgResolved = nil }
+func (a *App) invalidateResolvedImages() {
+	a.imgResolved = nil
+	a.invalidateNoteTargets()
+}
 
 func (a *App) session(id string) *spaceSession {
 	s := a.sessions[id]
@@ -928,6 +1070,7 @@ func (a *App) session(id string) *spaceSession {
 func (a *App) refreshTree() {
 	a.treeFor = ""
 	a.invalidatePageDBCache("")
+	a.invalidateNoteTargets()
 	a.syncTree()
 }
 
@@ -986,7 +1129,7 @@ func (a *App) openIn(sp *space.Space, rel string) {
 		if a.at < len(a.history) && a.history[a.at] == p {
 			return
 		}
-		if len(a.history) > 0 {
+		if len(a.history) > 0 && a.at < len(a.history) {
 			a.history = a.history[:a.at+1]
 		}
 		a.history = append(a.history, p)
@@ -1090,7 +1233,7 @@ func (a *App) showIn(sp *space.Space, rel string) bool {
 	}
 	if resident := a.residentDocument(sp.ID, rel); resident != nil {
 		if !resident.dirty() && resident.diskText != text {
-			replacement := openDocument(sp, rel, text, resident.source)
+			replacement := a.openDoc(sp, rel, text, resident.source)
 			if resident.isPDF() && replacement.isPDF() {
 				replacement.pdf.GoToPage(resident.pdf.CurrentPage, true)
 			} else if resident.isBook() && replacement.isBook() {
@@ -1119,7 +1262,7 @@ func (a *App) showIn(sp *space.Space, rel string) bool {
 		a.doc = cached
 	} else {
 		preferSource := cached != nil && cached.rel == rel && cached.source
-		a.doc = openDocument(sp, rel, text, preferSource)
+		a.doc = a.openDoc(sp, rel, text, preferSource)
 	}
 	if a.doc.isDatabase() {
 		if (prev == nil || prev.space != sp || prev.rel != rel) && !sp.IsExternal() {
@@ -1273,7 +1416,7 @@ func (a *App) reload() {
 		a.notify("重新载入 %s 失败。%v", vault.Title(rel), err)
 		return
 	}
-	next := openDocument(a.doc.space, rel, text, source)
+	next := a.openDoc(a.doc.space, rel, text, source)
 	if a.doc.isPDF() && next.isPDF() {
 		next.pdf.GoToPage(a.doc.pdf.CurrentPage, true)
 	} else if a.doc.isBook() && next.isBook() {
@@ -1334,7 +1477,7 @@ func (a *App) newDocAt(dir string, index int) {
 		title.Level = 1
 		doc.Blocks = []*model.Block{title, model.NewBlock("paragraph", "")}
 	}
-	content := editor.ExportMarkdown(doc)
+	content := a.exportNewMarkdown(doc)
 	rel, err := vault.CreateFile(sp.Root, dir, untitled, ".md", content)
 	if err != nil {
 		a.notify("新建文档失败。%v", err)
@@ -1391,7 +1534,7 @@ func (a *App) followTitle() {
 	if d == nil || d.isWhiteboard() || d.isPDF() || d.isBook() || d.isMDZ() || d.isDatabase() || d.space.IsExternal() || d.loadErr != nil || d.conflict || d.missing || !vault.IsDocument(d.rel) || d.dirty() {
 		return
 	}
-	if d.source && d.sourceComposing {
+	if d.sourceModeComposing() {
 		return
 	}
 	if _, composing := d.ed.MarkedRange(); composing {
@@ -1406,13 +1549,17 @@ func (a *App) followTitle() {
 		return // nothing to do, or done for this title already
 	}
 	sp := d.space
+	untitled := isUntitled(name)
+	var sources map[string]bool
+	if !untitled {
+		sources = a.renameSources(sp, d.rel)
+	}
 	for i := 1; i < 100; i++ {
 		want := title
 		if i > 1 {
 			want = fmt.Sprintf("%s %d", title, i)
 		}
-		sources := a.renameSources(sp, d.rel)
-		to, err := renameFile(sp, d.rel, want)
+		to, err := a.renameWithResources(sp, d.rel, want)
 		if errors.Is(err, vault.ErrExists) {
 			continue
 		}
@@ -1426,13 +1573,17 @@ func (a *App) followTitle() {
 		from := d.rel
 		d.named, d.namedFor = vault.Title(to), title
 		if to != from {
-			a.moved(sp, from, to)
-			if !isUntitled(name) {
+			a.movedKeepingTree(sp, from, to, !untitled)
+			if !untitled {
 				a.relink(name, vault.Title(to), sources)
 			}
 		}
 		if d.source {
-			d.sourceFocusPending = true
+			if d.sourceSplit && d.sourcePreviewEd != nil && d.sourceActiveSide == sourceSidePreview {
+				d.sourcePreviewEd.RequestFocus = true
+			} else {
+				d.sourceFocusPending = true
+			}
 		} else {
 			d.ed.RequestFocus = focus
 		}
@@ -1550,7 +1701,7 @@ func (a *App) finishRename(openDuplicated bool) {
 	}
 	sources := a.renameSources(sp, rel)
 	a.releasePDFHandles(sp, rel)
-	to, err := renameFile(sp, rel, name)
+	to, err := a.renameWithResources(sp, rel, name)
 	if err != nil {
 		a.reopenResidentPDFs(sp, rel)
 		a.notify("重命名 %s 失败。%v", path.Base(rel), err)
@@ -1561,9 +1712,6 @@ func (a *App) finishRename(openDuplicated bool) {
 	}
 	if to != rel {
 		a.moved(sp, rel, to)
-		if vault.IsWhiteboard(rel) || vault.IsPDF(rel) || vault.IsBook(rel) {
-			a.relinkWhiteboardEmbed(sp, rel, to)
-		}
 		if vault.IsDocument(rel) {
 			a.relink(vault.Title(rel), vault.Title(to), sources)
 		}
@@ -1605,12 +1753,28 @@ func (a *App) moveInto(rel, dir string) {
 	if dir != "" {
 		sp.SetExpanded(dir, true)
 	}
-	a.moved(sp, rel, to)
+	a.movedAfterRelocate(sp, rel, to)
 }
 
 // moved follows a file or folder of the space sp that moved from one path
 // to another.
 func (a *App) moved(sp *space.Space, from, to string) {
+	a.movedImpl(sp, from, to, true, true)
+}
+
+// movedAfterRelocate follows a move already handled by moveWithResources,
+// which already rewrote note section references for the move.
+func (a *App) movedAfterRelocate(sp *space.Space, from, to string) {
+	a.movedImpl(sp, from, to, true, false)
+}
+
+// movedKeepingTree is moved for a title-following rename: the sidebar node
+// is updated in place instead of re-reading the whole space folder.
+func (a *App) movedKeepingTree(sp *space.Space, from, to string, relinkSections bool) {
+	a.movedImpl(sp, from, to, false, relinkSections)
+}
+
+func (a *App) movedImpl(sp *space.Space, from, to string, refreshTree, relinkSections bool) {
 	if sp.IsExternal() && from != to {
 		delete(sp.ExternalFiles, from)
 	}
@@ -1627,7 +1791,92 @@ func (a *App) moved(sp *space.Space, from, to string) {
 	a.followSplitPaths(sp.ID, from, sp.ID, to)
 	a.followDatabaseRecordMove(sp, from, to)
 	a.saveState()
-	a.refreshTree()
+	if refreshTree {
+		a.refreshTree()
+	} else {
+		a.invalidatePageDBCache("")
+		a.renameTreeInPlace(sp, from, to)
+	}
+	a.relinkWhiteboardEmbed(sp, from, to)
+	if relinkSections {
+		a.relinkNoteSectionFiles(noteSectionMove{sp, sp, from, to}, false)
+	}
+}
+
+// renameTreeInPlace updates a single renamed document in the already-read
+// active-space tree, avoiding a full directory walk on every title change.
+func (a *App) renameTreeInPlace(sp *space.Space, from, to string) {
+	a.invalidateNoteTargets()
+	if sp == nil {
+		a.refreshTree()
+		return
+	}
+	if a.treeFor != sp.ID {
+		delete(a.pageTrees, sp.ID)
+		return
+	}
+	if a.treeErr != nil || path.Dir(from) != path.Dir(to) {
+		a.refreshTree()
+		return
+	}
+	node, parent := removeTreeNode(&a.tree, from)
+	if node == nil {
+		a.refreshTree()
+		return
+	}
+	node.Name = path.Base(to)
+	node.Path = to
+	*parent = append(*parent, node)
+	sortTreeNodes(*parent)
+
+	a.docs = a.docs[:0]
+	var walk func([]*vault.Node)
+	walk = func(nodes []*vault.Node) {
+		for _, n := range nodes {
+			if n.Dir {
+				walk(n.Children)
+			} else {
+				a.docs = append(a.docs, n)
+			}
+		}
+	}
+	walk(a.tree)
+}
+
+// removeTreeNode finds rel in nodes and removes it, returning the node and
+// the slice it was removed from.
+func removeTreeNode(nodes *[]*vault.Node, rel string) (*vault.Node, *[]*vault.Node) {
+	kids := *nodes
+	for i, n := range kids {
+		if n.Path == rel {
+			copy(kids[i:], kids[i+1:])
+			kids[len(kids)-1] = nil
+			*nodes = kids[:len(kids)-1]
+			return n, nodes
+		}
+		if n.Dir && strings.HasPrefix(rel, n.Path+"/") {
+			if child, parent := removeTreeNode(&n.Children, rel); child != nil {
+				return child, parent
+			}
+		}
+	}
+	return nil, nil
+}
+
+// sortTreeNodes orders folders first, then files, matching vault.Tree.
+func sortTreeNodes(nodes []*vault.Node) {
+	byName := func(a, b *vault.Node) int {
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	}
+	slices.SortStableFunc(nodes, func(a, b *vault.Node) int {
+		if a.Dir != b.Dir {
+			if a.Dir {
+				return -1
+			}
+			return 1
+		}
+		return byName(a, b)
+	})
 }
 
 // switchSpaceOnly makes the space with the ID active, without opening a
@@ -1644,6 +1893,8 @@ func (a *App) switchSpaceOnly(id string) bool {
 		a.clearPicks("")
 	}
 	a.finishSpaceEdit()
+	a.home.closeOverlays()
+	a.home.justCaptured = ""
 	from := a.pagerShown(a.now)
 	if cur := a.state.ActiveSpace(); cur != nil {
 		a.session(cur.ID).doc = a.doc
@@ -1783,7 +2034,7 @@ func (a *App) trash(rel string) {
 	}
 	kept, ok := a.keepDeleted(sp.ID, sp.Name, sp.Root, rel)
 	a.releasePDFHandles(sp, rel)
-	if err := a.trashItem(p); err != nil {
+	if err := a.trashDocOrItem(sp, rel, p); err != nil {
 		a.reopenResidentPDFs(sp, rel)
 		if ok {
 			a.bin.Forget(kept)
@@ -1830,6 +2081,15 @@ func (a *App) reloadPlugins() {
 	a.invalidateConflictsCache()
 }
 
+// defaultSpacesDir returns the parent folder where newly created spaces go by
+// default: the user's chosen directory in preferences, or cfg.DocumentsDir.
+func (a *App) defaultSpacesDir() string {
+	if a.prefs != nil && strings.TrimSpace(a.prefs.SpacesDir) != "" {
+		return a.prefs.SpacesDir
+	}
+	return a.cfg.DocumentsDir
+}
+
 // defaultRoot returns the folder a new space named name gets by default.
 func (a *App) defaultRoot(name string) string {
 	name = strings.Map(func(r rune) rune {
@@ -1841,7 +2101,7 @@ func (a *App) defaultRoot(name string) string {
 	if name == "" {
 		name = i18n.T("空间")
 	}
-	return filepath.Join(a.cfg.DocumentsDir, name)
+	return filepath.Join(a.defaultSpacesDir(), name)
 }
 
 const welcome = `# Welcome to ArcMD
@@ -1880,18 +2140,43 @@ func (a *App) exportMarkdown() {
 		return
 	}
 	a.doc.ed.UnmarkText()
+	a.doc.ed.FlushNoteSection()
+	if a.doc.sourcePreviewEd != nil {
+		a.doc.sourcePreviewEd.UnmarkText()
+		a.doc.sourcePreviewEd.FlushNoteSection()
+	}
+	a.doc.flushSourcePreviewEdits(false)
 	root, name, err := fileLocation(a.doc.space, a.doc.rel)
 	if err != nil {
 		a.notify("导出失败。%v", err)
 		return
 	}
-	rel, err := vault.CreateFile(root, path.Dir(name), a.doc.title()+" Export", ".md", editor.ExportMarkdown(a.documentForExport(a.doc)))
+	rel, err := vault.CreateFile(root, path.Dir(name), a.doc.title()+" Export", ".md", editor.ExportMarkdownWithLineEnding(a.documentForExport(a.doc), a.doc.targetLineEnding()))
 	if err != nil {
 		a.notify("导出失败。%v", err)
 		return
 	}
 	a.refreshTree()
 	a.notify("已导出 %s", rel)
+}
+
+// mygoLocaleTag returns the tag to pass to mygo.App.SetLocale so MyGo's
+// built-in controls and editing menus always match ArcMD's active language.
+// When following the system (prefLang == "") and the OS preferences already
+// name Chinese or English, returning "" clears any previously saved override
+// file so MyGo tracks OS language changes; otherwise the resolved ArcMD tag is
+// passed explicitly so MyGo does not fall back to a different language.
+func mygoLocaleTag(prefLang string, preferred []string, resolved string) string {
+	if prefLang != "" {
+		return resolved
+	}
+	for _, p := range preferred {
+		low := strings.ToLower(p)
+		if strings.HasPrefix(low, "zh") || strings.HasPrefix(low, "en") {
+			return ""
+		}
+	}
+	return resolved
 }
 
 // applyLanguage shows the interface in the language the preferences pick,
@@ -1907,7 +2192,10 @@ func (a *App) applyLanguage() {
 			sp.Name = i18n.T("外部空间")
 		}
 	}
-	if a.win != nil {
-		mygo.App.SetLocale(i18n.Language())
+	locale := mygoLocaleTag(a.prefs.Language, a.systemLanguages, i18n.Language())
+	if a.setLocale != nil {
+		a.setLocale(locale)
+	} else if a.win != nil {
+		mygo.App.SetLocale(locale)
 	}
 }

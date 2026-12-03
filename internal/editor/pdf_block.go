@@ -477,12 +477,14 @@ func (e *Editor) pdfURLAtCurrentPage(id, rawURL string) string {
 }
 
 // pdfControls renders rest-mode page steppers, context menus, recovery buttons,
-// or the live inline PDFView when e.pdfBrowsing is active.
-func (e *Editor) pdfControls(c *ui.Context, o Options) {
+// or the live inline PDFView when e.pdfBrowsing is active, returning the block
+// ID rendered inline in this build pass (if any).
+func (e *Editor) pdfControls(c *ui.Context, o Options) string {
 	if e.printing {
-		return
+		return ""
 	}
 	t := o.Theme
+	var inlineID string
 
 	// 1. Rest-mode controls for visible PDF embeds (page stepper, double-click to expand, context menu, error recovery).
 	for i := range e.visibleRows(1) {
@@ -501,6 +503,7 @@ func (e *Editor) pdfControls(c *ui.Context, o Options) {
 			if v == nil {
 				continue
 			}
+			inlineID = id
 			if e.pdfFocusPending {
 				v.RequestFocus = true
 				e.pdfFocusPending = false
@@ -661,37 +664,43 @@ func (e *Editor) pdfControls(c *ui.Context, o Options) {
 			}
 			return false
 		})
-		hit.ContextMenu(func(m *ui.Menu) {
+		hit.PopoverMenu(func(m *ui.Menu) {
 			curPage := e.pdfCurrentPageForBlock(b, r.pdfDoc)
 			clean, _ := ParsePDFURLPage(b.URL)
-			menuAction(m, i18n.T("全屏阅读"), func() { e.openPDFModal(id) })
-			menuAction(m, i18n.T("内联浏览"), func() { e.startPDFBrowsing(id) })
+			if GlassMenuItem(m, iconMaximize, i18n.T("全屏阅读")).Chosen() {
+				e.openPDFModal(id)
+			}
+			if GlassMenuItem(m, iconBookOpen, i18n.T("内联浏览")).Chosen() {
+				e.startPDFBrowsing(id)
+			}
 			if e.openPDF != nil {
-				menuAction(m, i18n.T("在分屏中阅读"), func() {
+				if GlassMenuItem(m, iconExternalSplit, i18n.T("在分屏中阅读")).Chosen() {
 					e.openPDF(WithPDFURLPage(clean, curPage+1), true)
-				})
-				menuAction(m, i18n.T("打开 PDF"), func() {
+				}
+				if GlassMenuItem(m, iconFileDoc, i18n.T("打开 PDF")).Chosen() {
 					e.openPDF(WithPDFURLPage(clean, curPage+1), false)
-				})
+				}
 			}
 			if !e.ReadOnly {
 				m.Separator()
-				menuAction(m, fmt.Sprintf(i18n.T("在文档中固定第 %d 页"), curPage+1), func() {
+				if GlassMenuItem(m, iconBookmark, fmt.Sprintf(i18n.T("在文档中固定第 %d 页"), curPage+1)).Chosen() {
 					e.pinPDFBlockPage(id, curPage+1)
-				})
+				}
 			}
 			if o.RevealImage != nil {
 				m.Separator()
-				menuAction(m, i18n.T("在文件夹中显示"), func() { o.RevealImage(clean) })
+				if GlassMenuItem(m, iconExternalLink, i18n.T("在文件夹中显示")).Chosen() {
+					o.RevealImage(clean)
+				}
 			}
 			if !e.ReadOnly {
 				m.Separator()
-				menuAction(m, i18n.T("删除"), func() {
+				if GlassDangerMenuItem(m, iconTrash, i18n.T("删除")).Chosen() {
 					e.deleteAtomicBlock(id, true)
 					e.RequestFocus = true
-				})
+				}
 			}
-		})
+		}, GlassPopoverMenuOptions(c.Theme(), e.page))
 
 		// Bottom-right quick page stepper on rest card (‹ 1 / N ›) so flipping slides
 		// in Markdown takes a single click without entering interactive scroll mode.
@@ -779,6 +788,7 @@ func (e *Editor) pdfControls(c *ui.Context, o Options) {
 			})
 		}
 	}
+	return inlineID
 }
 
 func (e *Editor) stepRestPDFPage(b *document.Block, doc *pdfdoc.Document, delta int) {

@@ -11,6 +11,7 @@ import (
 	"image"
 
 	"github.com/Ciao1019/ArcMD/internal/i18n"
+	uiglass "github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -29,6 +30,16 @@ const cropMin = 8
 
 // openCropper opens the dialog for picture id at url, framing all of it.
 func (e *Editor) openCropper(id, url string, b *ui.Bitmap) {
+	if e.loadRawImage != nil {
+		if res, ok := e.images[url]; ok && res.Local && len(res.Frames) == 0 {
+			bw, bh := b.Size()
+			if (res.Width > bw || res.Height > bh) && res.Width > 0 && res.Height > 0 {
+				if raw := e.loadRawImage(url); raw != nil {
+					b = ui.NewBitmap(raw)
+				}
+			}
+		}
+	}
 	w, h := b.Size()
 	e.cropper = imageCropper{open: true, id: id, url: url, bitmap: b, x1: float32(w), y1: float32(h)}
 }
@@ -66,6 +77,7 @@ func (k *imageCropper) resize(corner int, dx, dy float32) {
 func (e *Editor) cropView(c *ui.Context) {
 	k := &e.cropper
 	if !k.open || k.bitmap == nil {
+		k.bitmap = nil
 		return
 	}
 	t := c.Theme()
@@ -76,7 +88,8 @@ func (e *Editor) cropView(c *ui.Context) {
 	scale := min(float32(1), areaW/float32(max(1, iw)), areaH/float32(max(1, ih)))
 	pw, ph := float32(iw)*scale, float32(ih)*scale
 	ui.DialogBase(c.Key("image-crop"), &k.open, func(backdrop, panel ui.Element) {
-		backdrop.Background(e.page.Scrim)
+		// Blurred behind, as every dialog of the host.
+		backdrop.Background(e.page.Scrim).Material(uiglass.Blur{Radius: 4})
 		panel.Padding(16).Gap(12).Radius(12).Background(t.Background).Label(i18n.T("裁剪图片"))
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, i18n.T("裁剪图片")).FontSize(15).FontWeight(600).Grow(1)
@@ -137,21 +150,28 @@ func (e *Editor) cropView(c *ui.Context) {
 				}
 			}
 		})
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if ui.Button(c.Key("crop-reset"), i18n.T("重置")).Clicked() {
-				k.x0, k.y0, k.x1, k.y1 = 0, 0, float32(iw), float32(ih)
-			}
-			ui.Box(c).Grow(1)
-			if ui.Button(c.Key("crop-cancel"), i18n.T("取消")).Tooltip(i18n.T("取消 (Esc)")).Clicked() {
-				k.open = false
-			}
-			whole := k.cropRect() == image.Rect(0, 0, iw, ih)
-			if ui.PrimaryButton(c.Key("crop-apply"), i18n.T("裁剪")).Disabled(whole).Clicked() {
-				k.open = false
-				if e.cropImage != nil {
-					e.cropImage(k.id, k.url, k.cropRect())
+		// The main button in the menus' accent, as the host's dialogs.
+		bt := *t
+		if acc := e.page.MenuAccent; acc.A != 0 {
+			bt.Accent, bt.AccentHover, bt.AccentPressed = acc, acc.Mix(cropWhite, 0.12), acc.Mix(ui.RGB(0, 0, 0), 0.15)
+		}
+		ui.Themed(c.Key("crop-buttons"), &bt).Background(ui.Transparent).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if ui.Button(c.Key("crop-reset"), i18n.T("重置")).Clicked() {
+					k.x0, k.y0, k.x1, k.y1 = 0, 0, float32(iw), float32(ih)
 				}
-			}
+				ui.Box(c).Grow(1)
+				if ui.Button(c.Key("crop-cancel"), i18n.T("取消")).Tooltip(i18n.T("取消 (Esc)")).Clicked() {
+					k.open = false
+				}
+				whole := k.cropRect() == image.Rect(0, 0, iw, ih)
+				if ui.PrimaryButton(c.Key("crop-apply"), i18n.T("裁剪")).Disabled(whole).Clicked() {
+					k.open = false
+					if e.cropImage != nil {
+						e.cropImage(k.id, k.url, k.cropRect())
+					}
+				}
+			})
 		})
 	})
 }

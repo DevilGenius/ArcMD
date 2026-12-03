@@ -69,6 +69,23 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 		return true
 	}
 	e.sync()
+	if ev.Kind == ui.InputPointerDown && ev.Button == 0 && e.inInlineMathPopover(ev.X, ev.Y) {
+		e.UnmarkText()
+		e.clearBlocks()
+		e.pendingLink = linkSpan{}
+		e.markPop = markPopover{}
+		at := e.inlineMathSourceIndex(ev.X)
+		e.startTextSelection(ev, at)
+		e.selectionDrag.inlineMath = true
+		start, end := e.inlinePopStart, e.inlinePopStart+e.inlinePopLen
+		switch {
+		case ev.Clicks == 2:
+			e.selectWordInRange(at, start, end)
+		case ev.Clicks >= 3:
+			e.SetSelection(start, end)
+		}
+		return true
+	}
 	if e.blockPointer(ev) {
 		return true
 	}
@@ -78,17 +95,34 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 	if e.handleCompactScrollInput(ev) {
 		return true
 	}
+	if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+		e.clickSeq++
+		e.clickPoint = ui.Point{X: ev.X, Y: ev.Y}
+	}
 	if e.structuralPointer(ev) {
 		return true
 	}
 	switch ev.Kind {
 	case ui.InputPointerDown:
 		if ev.Button == 1 {
+			if _, composing := e.MarkedRange(); composing {
+				DismissNativeIME()
+				e.UnmarkText()
+			}
+			if e.inInlineMathPopover(ev.X, ev.Y) {
+				return false
+			}
 			if e.Anchor == e.Caret && len(e.blocks.ids) == 0 && !e.inSideMargin(ev.X, ev.Y) {
 				if at, ok := e.IndexForPoint(ui.Point{X: ev.X, Y: ev.Y}); ok {
+					if e.clickDisplayMath(ev, at) {
+						return false // The normal context menu still owns the click.
+					}
 					e.UnmarkText()
 					e.SetSelection(at, at)
 					e.vertical = false
+					if leaf := e.Engine.LeafAt(e.Caret); e.isCodeFolded(leaf.Block) {
+						e.revealKey = [2]uint64{e.Revision(), uint64(e.Caret)}
+					}
 				}
 			}
 			return false
@@ -97,10 +131,6 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 			return false
 		}
 		if left, right := e.contentSpanAt(ev.Y); ev.X < left || ev.X > right {
-			if e.clickInlineMathPopover(ev.X, ev.Y) {
-				e.blurStage = blurIdle
-				return true
-			}
 			if e.clickNumberedMarker(ev.X, ev.Y) {
 				e.blurStage = blurIdle
 				return true
@@ -122,9 +152,12 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 		if !ok {
 			return false
 		}
+		if e.clickDisplayMath(ev, at) {
+			return true
+		}
 		if ev.Mods&ui.Cmd != 0 {
-			if span, ok := e.linkAtPoint(ev.X, ev.Y, false); ok && open != nil {
-				open(span.url)
+			if span, ok := e.linkAtPoint(ev.X, ev.Y, false); ok && open != nil && safeLinkURL(span.url) {
+				open(strings.TrimSpace(span.url))
 				return true
 			}
 			if name := e.wikiAtPoint(ev.X, ev.Y); name != "" && e.openWiki != nil {
@@ -145,7 +178,7 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 		if e.clickNumberedMarker(ev.X, ev.Y) {
 			return true
 		}
-		if (!e.ReadOnly || e.directLinks) && ev.Mods == 0 && ev.Clicks < 2 {
+		if (!e.ReadOnly || e.directLinks || e.isLinkedInlineImagePoint(ev.X, ev.Y)) && ev.Mods == 0 && ev.Clicks < 2 {
 			if span, ok := e.linkAtPoint(ev.X, ev.Y, !e.directLinks); ok {
 				e.pendingLink = span
 				e.pendingLinkDown = ui.Point{X: ev.X, Y: ev.Y}
@@ -157,14 +190,7 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 				e.openMarkPopover(at)
 			}
 		}
-		e.dragging, e.reveal = true, false
-		e.selectionDrag = selectionDrag{scrollY: e.Scroll.Y, at: ev.Time}
-		e.outlineState.jump = outlineJump{}
-		if ev.Mods&ui.Shift != 0 {
-			e.SetSelection(e.Anchor, at)
-		} else {
-			e.SetSelection(at, at)
-		}
+		e.startTextSelection(ev, at)
 		if ev.Clicks == 2 {
 			if r := e.rowAt(at); r != nil && isPDFEmbed(r.leaf.Block) && !r.pdfBrowsing && r.pdfError == nil {
 				e.openPDFModal(r.leaf.Block.ID)
@@ -187,7 +213,6 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 			a, z := e.lineRange(at)
 			e.SetSelection(a, z)
 		}
-		e.vertical = false
 		return true
 	case ui.InputPointerMove:
 		if !e.dragging {
@@ -215,8 +240,8 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 			e.pendingLink = linkSpan{}
 			if e.Anchor == e.Caret {
 				if hit, ok := e.linkAtPoint(ev.X, ev.Y, !e.directLinks); ok && hit == span {
-					if e.ReadOnly && e.directLinks && open != nil {
-						open(span.url)
+					if e.ReadOnly && (e.directLinks || e.isLinkedInlineImagePoint(ev.X, ev.Y)) && open != nil && safeLinkURL(span.url) {
+						open(strings.TrimSpace(span.url))
 					} else if !e.ReadOnly {
 						e.openLinkSpan(span)
 					}
@@ -260,6 +285,16 @@ func (e *Editor) ClearFormatting() {
 	e.RequestFocus = true
 }
 
+// CopyPlainText copies the active text or block selection to the clipboard
+// as plain text with Markdown syntax and inline styling stripped.
+func (e *Editor) CopyPlainText() {
+	var write func(string)
+	if e.services != (ui.Services{}) {
+		write = e.services.WriteClipboard
+	}
+	e.command("copyPlain", nil, write)
+}
+
 func (e *Editor) command(command string, read func() string, write func(string)) bool {
 	// Copy leaves the page where the reader scrolled, even when the
 	// selected text is now offscreen.
@@ -275,6 +310,14 @@ func (e *Editor) command(command string, read func() string, write func(string))
 			}
 		}
 		e.copySelection(write)
+		return true
+	}
+	if command == "copyPlain" {
+		if len(e.blocks.ids) > 0 {
+			e.copyBlocksPlain(e.BlockSelection(), write)
+			return true
+		}
+		e.copyPlainSelection(write)
 		return true
 	}
 	if command == "cut" && len(e.blocks.ids) > 0 {
@@ -320,9 +363,8 @@ func (e *Editor) command(command string, read func() string, write func(string))
 			return true
 		}
 		startID := e.Engine.LeafAt(e.Caret).Block.ID
-		e.UnmarkText()
-		e.clearBlocks()
-		e.Buffer.ReplaceText(nil, read())
+		e.pastePlainSelection(read)
+		e.promoteNoteSection()
 		e.dismissInlineMenusOnPaste(startID)
 	case "undo":
 		e.Undo()
@@ -405,20 +447,21 @@ func (e *Editor) key(ev ui.InputEvent, read func() string, write func(string)) b
 		// Escape with nothing open selects the caret's block, as Notion's.
 		return true
 	}
-	// TextInput supplies the space (or an IME commit). Consume its key here
-	// so MyGo does not also interpret Space/Shift+Space as page scrolling;
-	// in read-only mode, page the viewport instead of refusing a space edit.
+	// The focused text client already prevents Space from scrolling. Leave
+	// the key to native text input so it can type a space or commit an IME
+	// candidate. A read-only page handles the key itself to scroll.
 	if key == ui.KeySpace && mods & ^ui.Shift == 0 {
-		if e.ReadOnly {
-			dy := max(e.viewport-40, e.viewport/2)
-			if mods == ui.Shift {
-				dy = -dy
-			}
-			e.scrollGlide = scrollGlideState{}
-			e.outlineState.jump = outlineJump{}
-			e.Scroll.Y = min(e.outlineState.scrollMax, max(0, e.Scroll.Y+dy))
-			e.readOnlySpace = true
+		if !e.ReadOnly {
+			return false
 		}
+		dy := max(e.viewport-40, e.viewport/2)
+		if mods == ui.Shift {
+			dy = -dy
+		}
+		e.scrollGlide = scrollGlideState{}
+		e.outlineState.jump = outlineJump{}
+		e.Scroll.Y = min(e.outlineState.scrollMax, max(0, e.Scroll.Y+dy))
+		e.readOnlySpace = true
 		return true
 	}
 	if _, composing := e.MarkedRange(); composing {
@@ -458,6 +501,8 @@ func (e *Editor) key(ev ui.InputEvent, read func() string, write func(string)) b
 	case "clear-format":
 		e.ClearFormatting()
 		return true
+	case "copy-plain":
+		return e.command("copyPlain", read, write)
 	case "newline":
 		e.Engine.Insert(document.NewBlock("paragraph", ""))
 		e.reveal = true
@@ -570,7 +615,15 @@ func (e *Editor) key(ev ui.InputEvent, read func() string, write func(string)) b
 		e.reveal, e.vertical = true, false
 		return true
 	case ui.KeyEnter:
+		if mods == 0 && !e.ReadOnly && e.mathPreviewID != "" {
+			e.mathPreviewID, e.reveal = "", true
+			return true
+		}
 		e.UnmarkText()
+		e.FlushNoteSection()
+		if p, ok := e.pendingImagePair(); ok && e.Anchor == e.Caret && p.end == e.Caret {
+			e.compileTypedImage(p.end + 1)
+		}
 		e.refused = e.refused || e.ReadOnly
 		if !shift && mods == 0 && !e.ReadOnly {
 			if e.consumeMathFenceEnter() || e.exitInlineMath() || e.cellEnter() {
@@ -626,6 +679,7 @@ func (e *Editor) delete(direction int, word, line bool) {
 		e.refused = true
 		return
 	}
+	e.mathPreviewID = ""
 	if direction < 0 && !word && !line && (e.rollbackSmartInput() || e.deletePair()) {
 		return
 	}
@@ -832,6 +886,10 @@ func (e *Editor) selectAll() {
 func (e *Editor) selectWord(at int) {
 	at = e.clamp(at)
 	a, z := e.lineRange(at)
+	e.selectWordInRange(at, a, z)
+}
+
+func (e *Editor) selectWordInRange(at, a, z int) {
 	// lineRange excludes a trailing CR. A click between CR and LF keeps
 	// that position, just as selection in the flattened text did.
 	if at > z {

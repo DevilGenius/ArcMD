@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Ciao1019/ArcMD/internal/fsutil"
 )
@@ -25,6 +26,13 @@ const (
 	PageZoomStep    float32 = 0.10
 )
 
+// Outline panel width bounds and default in DIPs; 0 in prefs.json means DefaultOutlineWidth.
+const (
+	MinOutlineWidth     float32 = 160
+	MaxOutlineWidth     float32 = 400
+	DefaultOutlineWidth float32 = 248
+)
+
 // Prefs are the preferences.
 type Prefs struct {
 	Version    int     `json:"version"`
@@ -36,7 +44,11 @@ type Prefs struct {
 	// NoAutosave disables background automatic saving so edits stay in memory
 	// until explicitly saved or confirmed when closing.
 	NoAutosave bool `json:"noAutosave,omitempty"`
-	NoAutoPair bool `json:"noAutoPair,omitempty"`
+	// LineEnding selects the line terminator written to Markdown files:
+	// "" (auto: preserve each existing file's style, defaulting to LF for new files),
+	// "lf" (always \n), or "crlf" (always \r\n).
+	LineEnding string `json:"lineEnding,omitempty"`
+	NoAutoPair bool   `json:"noAutoPair,omitempty"`
 	// NoDefaultTitle starts newly created blank documents with an empty
 	// paragraph instead of a default H1 page title.
 	NoDefaultTitle bool `json:"noDefaultTitle,omitempty"`
@@ -45,6 +57,10 @@ type Prefs struct {
 	ToolbarItems []string `json:"toolbarItems,omitempty"`
 	// AutoSpace puts a space between Chinese and Latin text as it is typed.
 	AutoSpace bool `json:"autoSpace,omitempty"`
+	// CopyPlainText strips Markdown formatting and omits external HTML/Markdown
+	// pasteboard formats on standard copy while keeping ArcMD's internal
+	// fragment format for in-app rich paste.
+	CopyPlainText bool `json:"copyPlainText,omitempty"`
 	// CodeNoWrap disables soft wrapping in code blocks by default so long
 	// lines scroll horizontally instead.
 	CodeNoWrap bool `json:"codeNoWrap,omitempty"`
@@ -62,10 +78,16 @@ type Prefs struct {
 	// Page the text column's width, one of Pages ("" the standard 820);
 	// SidebarDensity the sidebar file tree row density, one of SidebarDensities
 	// ("" the standard 32 DIP row height).
-	Font           string `json:"font,omitempty"`
-	Page           string `json:"page,omitempty"`
-	PaperPreset    string `json:"paperPreset,omitempty"`
-	SidebarDensity string `json:"sidebarDensity,omitempty"`
+	Font            string  `json:"font,omitempty"`
+	Page            string  `json:"page,omitempty"`
+	PaperPreset     string  `json:"paperPreset,omitempty"`
+	SidebarDensity  string  `json:"sidebarDensity,omitempty"`
+	OutlineDensity  string  `json:"outlineDensity,omitempty"`
+	OutlinePosition string  `json:"outlinePosition,omitempty"`
+	OutlineWidth    float32 `json:"outlineWidth,omitempty"`
+	// PreferPresetPaper uses the selected swatch's background even when
+	// style.json specifies a paper color. Other style fields still apply.
+	PreferPresetPaper bool `json:"preferPresetPaper,omitempty"`
 	// Typewriter keeps the line being written in the middle of the page.
 	Typewriter bool `json:"typewriter,omitempty"`
 	// DrawAnnotations lets the hand-drawn marks in view draw themselves,
@@ -76,7 +98,10 @@ type Prefs struct {
 	NoDim bool `json:"noDim,omitempty"`
 	// OutlineClosed collapses the outline left of the page, which is open
 	// by default.
-	OutlineClosed      bool `json:"outlineClosed,omitempty"`
+	OutlineClosed bool `json:"outlineClosed,omitempty"`
+	// Minimap shows a scaled overview of the document at the editor's right
+	// edge, with a viewport thumb for navigation.
+	Minimap            bool `json:"minimap,omitempty"`
 	MindMapBothSides   bool `json:"mindMapBothSides,omitempty"`
 	MindMapOpen        bool `json:"mindMapOpen,omitempty"`
 	SourceSplitSwapped bool `json:"sourceSplitSwapped,omitempty"`
@@ -99,6 +124,9 @@ type Prefs struct {
 	// ClipperExtensionIDs holds optional additional Chromium extension IDs
 	// allowed to connect to ArcMD's Native Messaging host alongside the built-in default.
 	ClipperExtensionIDs []string `json:"clipperExtensionIds,omitempty"`
+	// SpacesDir overrides the default parent folder for newly created spaces;
+	// "" uses the built-in default (~/.arcmd/spaces).
+	SpacesDir string `json:"spacesDir,omitempty"`
 }
 
 // AI selects a model service and its streaming protocol.
@@ -223,6 +251,9 @@ var (
 	Fonts            = []string{"", "serif", "kai", "mono"}
 	Pages            = []string{"narrow", "", "wide", "full"}
 	SidebarDensities = []string{"compact", "", "comfortable"}
+	OutlineDensities = []string{"compact", "", "comfortable"}
+	OutlinePositions = []string{"", "right"}
+	LineEndings      = []string{"", "lf", "crlf"}
 )
 
 // ValidToolbarItems are the quick-action IDs supported in the customizable
@@ -290,12 +321,44 @@ func (p *Prefs) SidebarRowHeight() float32 {
 	}
 }
 
+// NormalizeOutlineWidth clamps width to [MinOutlineWidth, MaxOutlineWidth]
+// rounded to whole DIPs, returning DefaultOutlineWidth for invalid or non-positive values.
+func NormalizeOutlineWidth(w float32) float32 {
+	if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) || w <= 0 {
+		return DefaultOutlineWidth
+	}
+	d := float32(math.Round(float64(w)))
+	if d < MinOutlineWidth {
+		return MinOutlineWidth
+	}
+	if d > MaxOutlineWidth {
+		return MaxOutlineWidth
+	}
+	return d
+}
+
+// EffectiveOutlineWidth returns the outline panel width in DIPs (248 when unset).
+func (p *Prefs) EffectiveOutlineWidth() float32 {
+	if p == nil {
+		return DefaultOutlineWidth
+	}
+	return NormalizeOutlineWidth(p.OutlineWidth)
+}
+
+// OutlineOnRight reports whether the outline panel sits on the right side of the page.
+func (p *Prefs) OutlineOnRight() bool {
+	return p != nil && p.OutlinePosition == "right"
+}
+
 func (p *Prefs) normalize() {
 	if p.AI.Protocol != "responses" && p.AI.Protocol != "chat-completions" {
 		p.AI.Protocol = ""
 	}
 	if p.Language != "zh-Hans" && p.Language != "en" {
 		p.Language = ""
+	}
+	if p.LineEnding != "lf" && p.LineEnding != "crlf" {
+		p.LineEnding = ""
 	}
 	if _, ok := fontFamilies[p.Font]; !ok {
 		p.Font = ""
@@ -308,6 +371,20 @@ func (p *Prefs) normalize() {
 	}
 	if p.SidebarDensity != "compact" && p.SidebarDensity != "comfortable" {
 		p.SidebarDensity = ""
+	}
+	if p.OutlineDensity != "compact" && p.OutlineDensity != "comfortable" {
+		p.OutlineDensity = ""
+	}
+	if p.OutlinePosition != "right" {
+		p.OutlinePosition = ""
+	}
+	if p.OutlineWidth != 0 {
+		w := NormalizeOutlineWidth(p.OutlineWidth)
+		if w == DefaultOutlineWidth {
+			p.OutlineWidth = 0
+		} else {
+			p.OutlineWidth = w
+		}
 	}
 	if !(p.FontSize >= 12 && p.FontSize <= 28) {
 		p.FontSize = 0
@@ -326,6 +403,16 @@ func (p *Prefs) normalize() {
 	p.CodeMaxHeight = sanitizeMaxHeight(p.CodeMaxHeight)
 	p.ImageMaxHeight = sanitizeMaxHeight(p.ImageMaxHeight)
 	p.ToolbarItems = normalizeToolbarItems(p.ToolbarItems)
+	if d := strings.TrimSpace(p.SpacesDir); d != "" {
+		d = filepath.Clean(d)
+		if filepath.IsAbs(d) {
+			p.SpacesDir = d
+		} else {
+			p.SpacesDir = ""
+		}
+	} else {
+		p.SpacesDir = ""
+	}
 }
 
 func normalizeToolbarItems(items []string) []string {

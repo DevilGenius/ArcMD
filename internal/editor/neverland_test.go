@@ -774,6 +774,8 @@ func TestTableEnterFlowAndRowDragReorder(t *testing.T) {
 	}
 	rb2 := rowBar(d, 2)
 	rb1 := rowBar(d, 1)
+	draggedCell := e.Doc.Blocks[0].Children[2].Children[0].ID
+	otherCell := e.Doc.Blocks[0].Children[1].Children[0].ID
 	sx, sy := bounds.X+rb2.X+rb2.W/2, bounds.Y+rb2.Y+rb2.H/2
 	ty := bounds.Y + rb1.Y + 4
 	tt.Move(sx, sy)
@@ -781,8 +783,23 @@ func TestTableEnterFlowAndRowDragReorder(t *testing.T) {
 	tt.Press(sx, sy)
 	tt.Move(sx, ty)
 	tt.Frame()
+	if _, dy := e.visualOffset(*e.indexedRow(e.rowIDs[draggedCell])); dy >= 0 {
+		t.Fatalf("dragged row did not move up, offset=%v", dy)
+	}
+	if _, dy := e.visualOffset(*e.indexedRow(e.rowIDs[otherCell])); dy <= 0 {
+		t.Fatalf("adjacent row did not make space, offset=%v", dy)
+	}
 	tt.Release(sx, ty)
 	tt.Frame()
+	if !e.motion.tableSliding {
+		t.Fatal("row did not animate from the drop position")
+	}
+	for range 5 {
+		tt.Advance(160 * time.Millisecond)
+	}
+	if _, dy := e.visualOffset(*e.indexedRow(e.rowIDs[draggedCell])); e.motion.tableSliding || dy != 0 {
+		t.Fatalf("row did not settle, offset=%v", dy)
+	}
 
 	tbl = e.Doc.Blocks[0]
 	if tbl.Children[1].Children[0].Text() != "R2A" || tbl.Children[2].Children[0].Text() != "R1A" {
@@ -1004,8 +1021,21 @@ func TestTableColumnDragReorderAndEqualWidthSnap(t *testing.T) {
 	if !e.tableColDrag.active || e.tableColDrag.to != 0 {
 		t.Fatalf("column drag did not target column 0: %+v", e.tableColDrag)
 	}
+	cellID := e.Doc.Blocks[0].Children[1].Children[2].ID
+	if dx, _ := e.visualOffset(*e.indexedRow(e.rowIDs[cellID])); dx >= 0 {
+		t.Fatalf("dragged column's cell did not move left, offset=%v", dx)
+	}
 	tt.Release(tx, sy)
 	tt.Frame()
+	if !e.motion.tableSliding {
+		t.Fatal("column did not animate from the drop position")
+	}
+	for range 5 {
+		tt.Advance(160 * time.Millisecond)
+	}
+	if dx, _ := e.visualOffset(*e.indexedRow(e.rowIDs[cellID])); e.motion.tableSliding || dx != 0 {
+		t.Fatalf("column did not settle, offset=%v", dx)
+	}
 
 	hdr := e.Doc.Blocks[0].Children[0].Children
 	if hdr[0].Text() != "ColC" || hdr[1].Text() != "ColA" || hdr[2].Text() != "ColB" {
@@ -1141,8 +1171,8 @@ func TestReview9FixesRegression(t *testing.T) {
 		t.Fatalf("columns col0 content corrupted: %+v", col0)
 	}
 
-	// 2. [P1] Centered README image badge (<a><img></a>) must stay lossless raw HTML
-	// instead of turning into an empty paragraph and dropping href/src on edit.
+	// 2. [P1] Centered README image badge (<a><img></a>) imports as a centered
+	// linked inline image and preserves both href and src on export and edit.
 	badges := []string{
 		"<div align=\"center\">\n  <a href=\"https://example.com/ci\"><img src=\"https://example.com/badge.svg\" alt=\"CI\"></a>\n</div>\n",
 		"<div align=\"center\"><a href=\"https://example.com/ci\"><img src=\"https://example.com/badge.svg\" alt=\"CI\"></a></div>\n",
@@ -1150,10 +1180,21 @@ func TestReview9FixesRegression(t *testing.T) {
 	}
 	for _, badgeMD := range badges {
 		bdoc := ImportMarkdown(badgeMD)
-		if len(bdoc.Blocks) != 1 || bdoc.Blocks[0].Kind != "raw" ||
-			!strings.Contains(bdoc.Blocks[0].Text(), "https://example.com/ci") ||
-			!strings.Contains(bdoc.Blocks[0].Text(), "https://example.com/badge.svg") {
-			t.Fatalf("centered badge lost raw HTML or URLs for %q: %+v", badgeMD, bdoc.Blocks)
+		if len(bdoc.Blocks) != 1 || bdoc.Blocks[0].Kind != "paragraph" || bdoc.Blocks[0].Align != "center" ||
+			len(bdoc.Blocks[0].Runs) != 1 || !bdoc.Blocks[0].Runs[0].IsImage() ||
+			bdoc.Blocks[0].Runs[0].Style.Link != "https://example.com/ci" ||
+			bdoc.Blocks[0].Runs[0].Image.URL != "https://example.com/badge.svg" ||
+			bdoc.Blocks[0].Runs[0].Image.Alt != "CI" {
+			t.Fatalf("centered badge did not import as linked inline image for %q: %+v", badgeMD, bdoc.Blocks)
+		}
+		if got := ExportMarkdown(bdoc); got != badgeMD {
+			t.Fatalf("unedited centered badge lost round-trip fidelity:\ngot:  %q\nwant: %q", got, badgeMD)
+		}
+		edited := bdoc.Clone()
+		edited.Blocks[0].Runs = append(edited.Blocks[0].Runs, document.Run{Text: " ok"})
+		exported := ExportMarkdown(edited)
+		if !strings.Contains(exported, "https://example.com/ci") || !strings.Contains(exported, "https://example.com/badge.svg") {
+			t.Fatalf("edited centered badge lost href/src: %q", exported)
 		}
 	}
 

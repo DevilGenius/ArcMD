@@ -6,11 +6,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ciao1019/ArcMD/internal/dbview"
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
+	uiglass "github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -28,6 +30,7 @@ func (a *App) Content() *ui.Content { return ui.View(a.View) }
 
 // View builds the window from the state, every frame.
 func (a *App) View(c *ui.Context) {
+	a.services = c.Services()
 	a.now, a.reduceMotion = c.Now(), c.Preferences().ReduceMotion
 	a.applyPendingDatabasePeekMode()
 	winW, _ := c.Size()
@@ -59,10 +62,16 @@ func (a *App) View(c *ui.Context) {
 	a.docTheme = base
 	th := space.ThemeOf(sp)
 	if f := &a.spaceForm; f.open && (f.id == "" || sp != nil && f.id == sp.ID) {
+		f.syncTimeGradient()
 		th = f.theme // the space being made or edited shows its look at once
 	}
-	a.look = lookOf(th, base.Dark)
+	sunNow := today()
+	a.look = lookOfAt(th, base.Dark, sunNow)
 	a.paperDark = a.look.Dark
+	if th.IsTimeGradient() {
+		a.paperDark = space.SunPaperDark(sunNow)
+		c.After(time.Minute - time.Duration(sunNow.Second())*time.Second)
+	}
 	if !a.spaceForm.open && a.pager.moving() {
 		// Paging, the window's tint is the two spaces either side mixed.
 		pos := a.pagerShown(c.Now())
@@ -70,15 +79,21 @@ func (a *App) View(c *ui.Context) {
 		pos = min(max(pos, 0), last)
 		lo := int(pos)
 		hi := min(lo+1, int(last))
-		x := lookOf(space.ThemeOf(a.state.Spaces[lo]), base.Dark)
-		y := lookOf(space.ThemeOf(a.state.Spaces[hi]), base.Dark)
+		x := lookOfAt(space.ThemeOf(a.state.Spaces[lo]), base.Dark, sunNow)
+		y := lookOfAt(space.ThemeOf(a.state.Spaces[hi]), base.Dark, sunNow)
 		a.look = mixLooks(x, y, float32(pos-float64(lo)))
 	}
 	t := spaceTheme(base, a.look)
 	c.SetTheme(t)
+	c.SetMenuPresentation(ui.PopoverMenus)
+	dbview.SetMenuAccent(accentFill(a.look))
 	a.syncTree()
 	a.syncWatches()
 	post := a.asyncPost()
+	visibleDocs := make(map[*document]bool, 4)
+	for _, vd := range a.visibleDocuments() {
+		visibleDocs[vd] = true
+	}
 	for _, d := range a.residentDocuments() {
 		a.withDocument(d, func() {
 			if a.autosaveEnabled() {
@@ -90,7 +105,9 @@ func (a *App) View(c *ui.Context) {
 			a.followTitle()
 			a.syncExcerpts(a.doc)
 		})
-		if a.win != nil {
+		if !visibleDocs[d] {
+			d.evictBackgroundImages()
+		} else if a.win != nil {
 			d.releaseShownImagePixels(c.Now())
 		}
 		if d.justSaved {
@@ -201,6 +218,8 @@ func (a *App) View(c *ui.Context) {
 	a.updateWindowView(c)
 	a.communityGroupView(c)
 	a.pdfExportView(c)
+	a.imageExportView(c)
+	a.docxExportView(c)
 	a.pluginSettingsView(c)
 	a.pluginInstallConfirmView(c)
 	a.pluginMarkdownView(c)
@@ -212,6 +231,7 @@ func (a *App) View(c *ui.Context) {
 	if a.captureSplits() {
 		a.saveState()
 	}
+	a.clearStartupGuard()
 }
 
 // shortcuts handles the window's keys.
@@ -268,12 +288,16 @@ func (a *App) shortcuts(c *ui.Context) {
 		a.openSettings(tabGeneral)
 	case a.pressed(c, "overview"):
 		a.toggleOverview()
+	case a.pressed(c, "space-home"):
+		a.openSpaceHome()
 	case a.pressed(c, "library"):
 		a.toggleLibrary()
 	case a.pressed(c, "outline"):
 		a.toggleOutline()
 	case a.pressed(c, "mindmap"):
 		a.toggleActiveDocumentMap()
+	case a.pressed(c, "minimap"):
+		a.toggleMinimap()
 	case a.pressed(c, "full-width"):
 		a.toggleFullWidth()
 	case !a.overlayBlocksZoom() && a.canZoomPage(a.doc) && a.pressed(c, "zoom-in"):
@@ -406,6 +430,17 @@ func (a *App) main(c *ui.Context, docked float32) {
 			a.toolbar(c, a.library.open && panel <= 0.5 && caption > 0 && w-docked < compactToolbarWidth, caption, cardW)
 			card := ui.Themed(c.Key("card"), a.documentTheme(a.paperDark)).Grow(1).MinHeight(0).Radius(10).
 				Shadow(0, 1, 4, 0, cardShadow(t)).Border(1, t.Border.Alpha(0.35)).Clip()
+			if a.isSpaceDeskActive() {
+				deskPal := spaceDeskColors(a.look.Dark, a.look)
+				card.Background(ui.Transparent).
+					Material(uiglass.Blur{Radius: 24}).
+					BorderWidth(1).
+					BorderLinearGradient(spaceDeskCardRim(deskPal)).
+					Shadow(0, 8, 28, -6, deskPal.cardShadow).
+					Draw(func(p *ui.Painter, r ui.Rect) {
+						paintSpaceDeskGlass(p, r, 10, deskPal)
+					})
+			}
 			a.splitDropTarget(c, card)
 			a.tourMark("bookmarks", card)
 			card.Children(func() { a.documentContent(c, a.doc, cardW) })
@@ -423,6 +458,10 @@ func (a *App) documentContent(c *ui.Context, d *document, cardWidth float32) {
 		return
 	}
 	if d == nil {
+		if sp := a.state.ActiveSpace(); sp != nil && !sp.IsExternal() && a.treeErr == nil {
+			a.spaceHomeView(c, sp, cardWidth)
+			return
+		}
 		a.emptyState(c)
 		return
 	}
@@ -430,7 +469,7 @@ func (a *App) documentContent(c *ui.Context, d *document, cardWidth float32) {
 		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
 			ui.Text(c, i18n.T("文档无法打开")).FontSize(20)
 			ui.Text(c, d.loadErr.Error()).TextColor(c.Theme().Danger).MaxWidth(460)
-			if ui.Button(c, i18n.T("重新载入")).Clicked() {
+			if a.button(c, "reload-document", i18n.T("重新载入"), sbtnSecondary, false).Clicked() {
 				a.activateDocument(d)
 				a.reload()
 			}
@@ -530,7 +569,7 @@ func (a *App) toolbar(c *ui.Context, compact bool, caption, cardWidth float32) {
 	right += caption
 	toolbar := ui.Row(c.Key("toolbar")).Height(max(bar.Height, 46)).Padding(0, right, 0, 0).Gap(2).AlignItems(ui.Center).DragWindow()
 	if a.doc != nil && a.doc.loadErr == nil && !a.doc.isPDF() && !a.doc.isBook() && !a.doc.isMDZ() && !a.doc.isDatabase() && !a.doc.isWhiteboard() {
-		toolbar.ContextMenu(a.customToolbarContextMenu)
+		a.contextMenu(c, toolbar, a.customToolbarContextMenu)
 	}
 	if a.qa.shown > 0.5 {
 		// A narrow document's controls must not paint or receive clicks over
@@ -555,8 +594,27 @@ func (a *App) toolbar(c *ui.Context, compact bool, caption, cardWidth float32) {
 		if iconButton(c, "forward", iconForward, i18n.T("前进"), a.withKey(i18n.T("前进"), "forward"), !a.canGo(1)).Clicked() {
 			a.goHistory(1)
 		}
+		if sp := a.state.ActiveSpace(); sp != nil && !sp.IsExternal() {
+			homeBtn := iconButton(c, "space-home", iconHome, i18n.T("空间书桌"), a.withKey(i18n.T("空间书桌"), "space-home"), false)
+			if a.doc == nil && a.split == nil && !(a.spaceForm.open && a.spaceForm.id == "") {
+				homeBtn.Background(glass(c.Theme()))
+			}
+			if homeBtn.Clicked() {
+				a.openSpaceHome()
+			}
+		}
 		ui.Box(c).Width(6)
-		a.address(c)
+		// Keep the address pill sized to its content inside a flex slot so the
+		// remaining toolbar strip stays an unobstructed native DragWindow area.
+		// When the toolbar has enough net width, cap long paths at 80% of the
+		// slot so even very long filenames leave an easy-to-grab drag strip.
+		usable := cardWidth - right
+		if a.folded() {
+			usable -= bar.Left + 4
+		}
+		ui.Row(c.Key("address-slot")).Grow(1).Basis(0).MinWidth(0).AlignItems(ui.Center).Children(func() {
+			a.address(c, usable >= 520)
+		})
 		ui.Box(c).Width(6)
 		a.documentCornerWidth(c, a.doc, cardWidth)
 		a.gitToolbarButton(c)
@@ -571,24 +629,28 @@ func (a *App) toolbar(c *ui.Context, compact bool, caption, cardWidth float32) {
 	})
 }
 
-// address shows where the document is as a quiet clickable title bar: the
-// space, its folders and its name; a click opens the command bar.
-func (a *App) address(c *ui.Context) {
+// address shows where the document is as a compact clickable title pill: the
+// space, its folders and its name; a click opens the command bar, while the
+// empty strip to its right remains part of the toolbar's DragWindow region.
+func (a *App) address(c *ui.Context, reserveDrag bool) {
 	t := c.Theme()
-	f := ui.Row(c.Key("address")).Grow(1).MinWidth(0).Height(30).Radius(8).PaddingX(8).Gap(7).
+	f := ui.Row(c.Key("address")).Shrink(1).MinWidth(0).Height(30).Radius(8).PaddingX(8).Gap(7).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable().Role(ui.RoleButton).Label(i18n.T("文档路径"))
+	if reserveDrag {
+		f.MaxWidthPercent(80)
+	}
 	if f.Hovered() {
 		f.Background(hoverFill(t))
 	}
 	f.Children(func() {
 		if a.spaceForm.open && a.spaceForm.id == "" {
-			ui.Icon(c, iconSearch).FontSize(14).TextColor(t.TextMuted)
-			ui.Text(c, i18n.T("新空间")).TextColor(t.TextMuted).NoWrap()
+			ui.Icon(c, iconSearch).FontSize(14).TextColor(t.TextMuted).Shrink(0)
+			ui.Text(c, i18n.T("新空间")).TextColor(t.TextMuted).SingleLine().Shrink(1).MinWidth(0)
 			return
 		}
 		if a.doc == nil {
-			ui.Icon(c, iconSearch).FontSize(14).TextColor(t.TextMuted)
-			ui.Text(c, i18n.T("搜索或打开文档")).TextColor(t.TextMuted).NoWrap()
+			ui.Icon(c, iconSearch).FontSize(14).TextColor(t.TextMuted).Shrink(0)
+			ui.Text(c, i18n.T("搜索或打开文档")).TextColor(t.TextMuted).SingleLine().Shrink(1).MinWidth(0)
 			return
 		}
 		fileIcon(c, a.doc.rel, a.iconTitle(a.doc.space.ID, a.doc.rel), 16)
@@ -603,7 +665,6 @@ func (a *App) address(c *ui.Context) {
 			tip = sp.ExternalFiles[a.doc.rel]
 		}
 		ui.Text(c, path.Base(a.doc.rel)).FontWeight(500).SingleLine().Shrink(1).MinWidth(0).Tooltip(tip)
-		ui.Spacer(c)
 		status, color := "", t.TextMuted
 		switch {
 		case a.doc.saveErr != nil:
@@ -612,7 +673,7 @@ func (a *App) address(c *ui.Context) {
 			status = i18n.T("已修改")
 		}
 		if status != "" {
-			ui.Text(c, status).FontSize(12).TextColor(color).NoWrap().Tooltip(errText(a.doc.saveErr))
+			ui.Text(c, status).FontSize(12).TextColor(color).NoWrap().Shrink(0).Tooltip(errText(a.doc.saveErr))
 		}
 	})
 	if f.Clicked() {
@@ -694,13 +755,13 @@ func (a *App) emptyState(c *ui.Context) {
 		}
 		ui.Row(c).Gap(8).Children(func() {
 			if sp.IsExternal() {
-				if ui.PrimaryButton(c.Key("empty-open"), i18n.T("打开文件…")).Clicked() {
+				if a.button(c, "empty-open", i18n.T("打开文件…"), sbtnPrimary, false).Clicked() {
 					a.chooseExternalFiles()
 				}
-			} else if ui.PrimaryButton(c.Key("empty-new"), i18n.T("新建文档")).Tooltip("⌘N").Clicked() {
+			} else if a.button(c, "empty-new", i18n.T("新建文档"), sbtnPrimary, false).Tooltip("⌘N").Clicked() {
 				a.newDoc("")
 			}
-			if ui.Button(c.Key("empty-palette"), i18n.T("命令栏")).Tooltip("⌘K").Clicked() {
+			if a.button(c, "empty-palette", i18n.T("命令栏"), sbtnSecondary, false).Tooltip("⌘K").Clicked() {
 				a.openPalette()
 			}
 		})

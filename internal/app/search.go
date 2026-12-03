@@ -1,10 +1,15 @@
 package app
 
 import (
+	"bufio"
+	"io"
 	"maps"
+	"os"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Ciao1019/ArcMD/internal/bookdoc"
 	"github.com/Ciao1019/ArcMD/internal/database"
@@ -23,9 +28,12 @@ import (
 type searchState struct {
 	index *search.Index
 	// A pointer move or viewport resize does not change searchable text.
-	liveBase, overlay *search.Index
-	liveDocs          map[*document]liveStamp
-	overlayReady      bool
+	overlay *search.Index
+	// Footers and query results compare revisions so background documents
+	// can reuse their results without keeping old workspace indexes alive.
+	liveRevision uint64
+	liveDocs     map[*document]liveStamp
+	overlayReady bool
 	// busy is set while a refresh runs, again when another was asked for
 	// meanwhile.
 	busy, again bool
@@ -46,10 +54,8 @@ type liveStamp struct {
 }
 
 type hitsKey struct {
-	query string
-	index *search.Index
-	doc   *document
-	rev   uint64
+	query        string
+	liveRevision uint64
 }
 
 // extractText is the plain text a document file is searched by: its
@@ -99,16 +105,160 @@ func extractText(name, content string) (search.Extracted, error) {
 		return search.Extracted{Text: doc.PlainText(), Icon: doc.Icon}, nil
 	}
 	text, icon := editor.ExtractMarkdownText(content)
-	if fm, _, hasFM, _ := database.SplitFrontmatter(content); hasFM && fm != nil && !fm.IsEmpty() {
-		if fmText := extractFrontmatterSearchText(fm); fmText != "" {
-			if text != "" {
-				text += "\n" + fmText
-			} else {
-				text = fmText
+	if hasFrontmatterHeader(content) {
+		if fm, _, hasFM, _ := database.SplitFrontmatter(content); hasFM && fm != nil && !fm.IsEmpty() {
+			if fmText := extractFrontmatterSearchText(fm); fmText != "" {
+				if text != "" {
+					text += "\n" + fmText
+				} else {
+					text = fmText
+				}
 			}
 		}
 	}
 	return search.Extracted{Text: text, Icon: icon}, nil
+}
+
+func hasFrontmatterHeader(s string) bool {
+	s = strings.TrimPrefix(s, "\xef\xbb\xbf")
+	return strings.HasPrefix(s, "---\n") || strings.HasPrefix(s, "---\r\n")
+}
+
+const (
+	largeMarkdownThreshold = 512 << 10
+	maxIndexedPlainBytes   = 2 << 20
+)
+
+func extractDocumentFile(name, fullPath string, size int64) (search.Extracted, bool, error) {
+	if vault.IsPDF(name) {
+		doc, err := pdfdoc.Open(fullPath)
+		if err != nil {
+			return search.Extracted{}, true, nil
+		}
+		defer doc.Close()
+		return search.Extracted{Text: doc.PlainText(200)}, true, nil
+	}
+	if vault.IsBook(name) {
+		doc, err := bookdoc.Open(fullPath)
+		if err != nil {
+			return search.Extracted{}, true, nil
+		}
+		defer doc.Close()
+		return search.Extracted{Text: doc.PlainText(200)}, true, nil
+	}
+	if vault.IsMDZ(name) {
+		arc, err := mdz.Open(fullPath)
+		if arc == nil {
+			_ = err
+			return search.Extracted{}, true, nil
+		}
+		defer arc.Close()
+		return search.Extracted{Text: arc.PlainText(maxIndexedPlainBytes)}, true, nil
+	}
+	if vault.IsMarkdown(name) && size > largeMarkdownThreshold {
+		ex, err := extractLargeMarkdownFile(fullPath)
+		return ex, true, err
+	}
+	return search.Extracted{}, false, nil
+}
+
+func extractLargeMarkdownFile(fullPath string) (search.Extracted, error) {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return search.Extracted{}, err
+	}
+	defer func() { _ = f.Close() }()
+
+	r := bufio.NewReaderSize(f, 64<<10)
+	var b strings.Builder
+	var fmBuf strings.Builder
+	inFM := false
+	firstLine := true
+	icon := ""
+
+	for b.Len() < maxIndexedPlainBytes {
+		line, readErr := r.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			if firstLine {
+				firstLine = false
+				trimmed = strings.TrimPrefix(trimmed, "\xef\xbb\xbf")
+				if trimmed == "---" {
+					inFM = true
+					fmBuf.WriteString("---\n")
+					if readErr != nil {
+						break
+					}
+					continue
+				}
+			} else if inFM {
+				fmBuf.WriteString(trimmed)
+				fmBuf.WriteByte('\n')
+				if trimmed == "---" || trimmed == "..." {
+					inFM = false
+					if fm, _, hasFM, _ := database.SplitFrontmatter(fmBuf.String()); hasFM && fm != nil {
+						if ic, ok := fm.Get("icon"); ok {
+							icon = strings.TrimSpace(ic.Scalar)
+						}
+						if fmText := extractFrontmatterSearchText(fm); fmText != "" {
+							b.WriteString(fmText)
+							b.WriteByte('\n')
+						}
+					}
+				} else if fmBuf.Len() > 64<<10 {
+					inFM = false
+				}
+				if readErr != nil {
+					break
+				}
+				continue
+			}
+
+			cleaned := stripDataURIs(trimmed)
+			if cleaned != "" {
+				rem := maxIndexedPlainBytes - b.Len()
+				if len(cleaned) > rem {
+					for rem > 0 && !utf8.RuneStart(cleaned[rem]) {
+						rem--
+					}
+					cleaned = cleaned[:rem]
+				}
+				b.WriteString(cleaned)
+				b.WriteByte('\n')
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return search.Extracted{}, readErr
+		}
+	}
+	return search.Extracted{Text: strings.TrimSpace(b.String()), Icon: icon}, nil
+}
+
+func stripDataURIs(line string) string {
+	idx := strings.Index(line, "data:")
+	if idx < 0 {
+		return line
+	}
+	var out strings.Builder
+	s := line
+	for {
+		i := strings.Index(s, "data:")
+		if i < 0 {
+			out.WriteString(s)
+			break
+		}
+		out.WriteString(s[:i])
+		rest := s[i:]
+		end := strings.IndexAny(rest, ") \t\"'>")
+		if end < 0 {
+			break
+		}
+		s = rest[end:]
+	}
+	return out.String()
 }
 
 func extractFrontmatterSearchText(fm *database.FrontmatterDoc) string {
@@ -186,6 +336,9 @@ func (a *App) refreshSearch() {
 	cachePath := a.searchCachePath()
 	s.busy = true
 	done := func(ix *search.Index) {
+		if s.index != ix {
+			s.invalidateOverlay()
+		}
 		s.index, s.indexedSeq, s.busy = ix, snapSeq, false
 		if s.again {
 			s.again = false
@@ -197,17 +350,14 @@ func (a *App) refreshSearch() {
 		post = a.win.Update
 	}
 	if !s.async || post == nil {
-		ix, changed := search.RefreshChanged(prev, roots, extractText)
-		if changed && cachePath != "" {
-			_ = search.SaveCache(cachePath, ix)
-		}
+		ix, _ := search.RefreshToCache(prev, roots, cachePath, extractText, extractDocumentFile)
 		done(ix)
 		return
 	}
 	go func() {
-		ix, changed := search.RefreshChanged(prev, roots, extractText)
-		if changed && cachePath != "" {
-			_ = search.SaveCache(cachePath, ix)
+		ix, changed := search.RefreshToCache(prev, roots, cachePath, extractText, extractDocumentFile)
+		if changed && ix != nil && ix.Len() >= 100 {
+			debug.FreeOSMemory()
 		}
 		post(func() { done(ix) })
 	}()
@@ -217,9 +367,10 @@ func (a *App) refreshSearch() {
 // it is now, edits included.
 func (a *App) textHits(query string) []search.Hit {
 	s := &a.search
-	k := hitsKey{query: query, index: a.liveIndex()}
+	ix := a.liveIndex()
+	k := hitsKey{query: query, liveRevision: s.liveRevision}
 	if k != s.hitsKey {
-		s.hits, s.hitsKey = k.index.SearchMulti(query, nil, searchLimit), k
+		s.hits, s.hitsKey = ix.SearchMulti(query, nil, searchLimit), k
 	}
 	return s.hits
 }
@@ -438,6 +589,12 @@ func (a *App) syncSavedSearch(d *document) {
 	a.refreshSearch()
 }
 
+func (s *searchState) invalidateOverlay() {
+	s.overlayReady = false
+	s.liveDocs = nil
+	s.overlay = nil
+}
+
 func (a *App) liveIndex() *search.Index {
 	s := &a.search
 	visible := map[*document]bool{}
@@ -445,12 +602,12 @@ func (a *App) liveIndex() *search.Index {
 		visible[d] = true
 	}
 	var docs []*document
-	unchanged := s.overlayReady && s.liveBase == s.index
+	unchanged := s.overlayReady
 	for _, d := range a.residentDocuments() {
 		if d.loadErr != nil {
 			continue
 		}
-		_, indexed := s.index.TextOf(d.space.ID, d.rel)
+		indexed := s.index.Has(d.space.ID, d.rel)
 		stale := d.savedSeq > s.indexedSeq
 		if !d.dirty() && !stale && (indexed || !visible[d]) {
 			continue
@@ -470,7 +627,8 @@ func (a *App) liveIndex() *search.Index {
 		s.liveDocs[d] = liveStamp{docSearchRevision(d), place{d.space.ID, d.rel}}
 		live = append(live, search.Live{Space: d.space.ID, Path: d.rel, Text: d.plainText()})
 	}
-	s.overlay, s.liveBase, s.overlayReady = s.index.WithLive(live), s.index, true
+	s.overlay, s.overlayReady = s.index.WithLive(live), true
+	s.liveRevision++
 	return s.overlay
 }
 

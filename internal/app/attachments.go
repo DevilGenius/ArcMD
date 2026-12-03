@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -103,7 +104,7 @@ func (a *App) insertImages(paths []string, at int) {
 		return
 	}
 	d := a.doc
-	if d == nil || d.loadErr != nil || d.source {
+	if d == nil || d.loadErr != nil || d.activeRichEditor() == nil {
 		return
 	}
 	autoUpload := a.imageHostAutoUploadEnabled()
@@ -147,26 +148,32 @@ func (a *App) insertImages(paths []string, at int) {
 }
 
 // pasteImage saves a picture pasted from the clipboard beside the document
-// as a PNG and inserts it at the caret, or uploads it to the configured
-// image-host plugin when enabled.
-func (a *App) pasteImage(png []byte) {
+// (preserving GIF bytes as .gif and otherwise saving as .png) and inserts it
+// at the caret, or uploads it to the configured image-host plugin when enabled.
+func (a *App) pasteImage(data []byte) {
 	if a.doc == nil || a.doc.ed.ReadOnly {
 		return
 	}
 	d := a.doc
-	if d == nil || d.loadErr != nil || d.source {
+	if d == nil || d.loadErr != nil || d.activeRichEditor() == nil {
 		return
+	}
+	fileName := i18n.T("粘贴的图片.png")
+	contentType := "image/png"
+	if bytes.HasPrefix(data, []byte("GIF8")) {
+		fileName = i18n.T("粘贴的图片.gif")
+		contentType = "image/gif"
 	}
 	if a.imageHostAutoUploadEnabled() {
 		a.uploadImagesViaHost(d, []pendingImage{{
-			name:        i18n.T("粘贴的图片.png"),
+			name:        fileName,
 			alt:         i18n.T("粘贴的图片"),
-			contentType: "image/png",
-			data:        png,
+			contentType: contentType,
+			data:        data,
 		}}, -1)
 		return
 	}
-	rel, err := a.writeAsset(path.Dir(d.rel), i18n.T("粘贴的图片.png"), png)
+	rel, err := a.writeAsset(path.Dir(d.rel), fileName, data)
 	if err != nil {
 		a.notify("粘贴图片失败。%v", err)
 		return
@@ -189,7 +196,10 @@ func (a *App) placeImages(blocks []*model.Block, at int) {
 	if len(blocks) == 0 {
 		return
 	}
-	ed := a.doc.ed
+	ed := a.doc.activeRichEditor()
+	if ed == nil || ed.ReadOnly {
+		return
+	}
 	if at >= 0 {
 		ed.Engine.InsertAt(at, blocks...)
 	} else {
@@ -242,6 +252,9 @@ func (a *App) writeAssetFor(d *document, dir, name string, data []byte) (string,
 		writeDir = path.Join(path.Dir(nameOnDisk), assetsDir)
 	} else if folder := attachmentFolder(d.space); folder != "" {
 		writeDir, urlDir, folderMode = folder, folder, true
+	} else if perDocAssets(d.space) {
+		docAssets := vault.DocAssetsDirName(d.rel)
+		writeDir, urlDir = path.Join(dir, docAssets), docAssets
 	}
 	base := assetName(name)
 	ext := vault.FileExt(base)
@@ -271,6 +284,8 @@ func (a *App) writeAssetFor(d *document, dir, name string, data []byte) (string,
 		a.markSelfWrite(full)
 		if folderMode {
 			rel = docRelativeURL(dir, path.Join(urlDir, name))
+		} else {
+			rel = escapeImagePath(rel)
 		}
 		return rel, nil
 	}

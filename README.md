@@ -6,7 +6,7 @@
 
 简体中文 · [English](README.en.md)
 
-<a href="mygo.json"><img src="https://img.shields.io/badge/version-0.5.2-F21158" alt="版本 0.5.2"></a>
+<a href="mygo.json"><img src="https://img.shields.io/badge/version-0.6.0-F21158" alt="版本 0.6.0"></a>
 <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-F25F11" alt="支持 macOS、Windows 与 Linux">
 <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/built%20with-Go%20%2B%20MyGo-00ADD8?logo=go&amp;logoColor=white" alt="使用 Go 与 MyGo 原生开发"></a>
 <a href=".github/workflows/build.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088ff?logo=githubactions&amp;logoColor=white" alt="CI 工作流配置"></a>
@@ -27,7 +27,7 @@
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-windows-zh-CN.svg" height="56" alt="下载 ArcMD Windows 版：x64 安装程序与 ZIP"></a>
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-linux-zh-CN.svg" height="56" alt="下载 ArcMD Linux 版：x64 与 ARM64，DEB 与 TAR.GZ"></a>
 
-<sub>当前版本为 0.5.2，按钮会打开发布页；也可以直接<a href="#从源码运行">从源码运行</a>。</sub>
+<sub>当前版本为 0.6.0，按钮会打开发布页；也可以直接<a href="#从源码运行">从源码运行</a>。</sub>
 
 <br><br>
 
@@ -113,11 +113,13 @@ ArcMD 直接以标准 **`.md` Markdown** 作为主格式，编辑时在后台原
 | **丰富内容块** | H1–H6 标题、嵌套列表与任务、引用、五色可换图标高亮块、17 种语言状态机增量高亮代码块（支持单块自动换行切换）、原生 Mermaid 流程图与可无损缩放时序图、Excalidraw 兼容手绘白板（`.excalidraw.svg` / `.excalidraw` 与 `/` 内嵌白板）、`\boldsymbol` 与 `\tag` 数学公式、原生 `<kbd>` 3D 键帽与常见行内/块级 HTML、`<details>` 折叠块、脚注、上下标、`:sm` 表情与 `@` 日期/文档提及、可选中英文自动加空格。 |
 | **表格、双栏与媒体** | CSV/TSV 粘贴建表、行列拖拽换位、跨格合并拆分、16 色底色、按列自然排序；可调比例双栏布局；空间自定义附件目录与移动自动重链、图片无损裁剪（保留原图）与页面内 GIF 播放；框选多块批量操作与目录拖拽移动整章。 |
 | **分屏、命令栏与模板** | 最多四分屏并排或拆分为独立原生窗口；侧边栏多选与批量移动/建夹；零阻塞 <kbd>⌘K</kbd> 命令栏（拼音/首字母与多关键词全文检索、持久化磁盘缓存、<kbd>⇧⌘R</kbd> 跨文档替换与一键撤销）；空间模板（`{{date}}` / `{{time}}` / `{{weekday}}` / `{{title}}`）与 <kbd>⌥⌘T</kbd> 今日笔记。 |
-| **导图、双链与守护** | <kbd>⌃⌘M</kbd> 原生可导航文档思维导图；`[[双链]]` 跨空间补全、反向链接聚合与改名自动同步，`#标签` 全局整理；<kbd>⇧⌘F</kbd> 专注模式、段落余晖淡化、打字机滚动、字数目标与分屏只读锁；<kbd>⇧⌘M</kbd> 同步位置 Markdown 预览、纯 Go 矢量 PDF（Type 3 字形、目录书签与可点击链接） / 独立 HTML 导出；`.arcmd/history` 命名里程碑、Git 差异视图与 IDEA 式三栏合并恢复。 |
+| **导图、双链与守护** | <kbd>⌃⌘M</kbd> 原生可导航文档思维导图；可选右侧文档小地图（CodeGlance 式整页缩略图与视口，默认关闭）；`[[双链]]` 跨空间补全、反向链接聚合与改名自动同步，`#标签` 全局整理；<kbd>⇧⌘F</kbd> 专注模式、段落余晖淡化、打字机滚动、字数目标与分屏只读锁；<kbd>⇧⌘M</kbd> 同步位置 Markdown 预览、纯 Go 矢量 PDF（Type 3 字形、目录书签与可点击链接） / 独立 HTML 导出；`.arcmd/history` 命名里程碑、Git 差异视图与 IDEA 式三栏合并恢复。 |
 | **两栖多维数据库** | 原生 `.db.md` 两栖多维表格引擎（每条记录即本地 `.md` + Frontmatter 双向同步，自带离线 GFM 表格快照）；支持表格、看板、日历（日/周/月/年/日程）、甘特时间轴、列表、画廊、图表、动态流与表单 **9 种视图**、18 种属性（含跨库双向 Relation / Rollup / Formula 2.0）、条件着色、CSV / Notion 导入、文档内嵌 Linked View 与 120 Hz 弹簧微动效。 |
 | **空间问答与云端同步** | <kbd>⌘J</kbd> 打开只读空间问答面板（零向量库，流式内联引用胶囊、滑移预览与直达块定位，支持 OpenAI / DeepSeek / OpenRouter / 本地 Ollama、流式 Chat Completions 与 Responses 协议切换及终端 `arcmd ask -protocol` / `ARCMD_AI_PROTOCOL`）；支持 `arcmd mcp` 与 CLI 让本地 Agent 协同读写空间、白板与数据库；纯 Go `wazero` WASM 插件沙箱，支持从插件市场按需安装官方「云端同步」（S3 / R2 / OSS / COS / MinIO 与 WebDAV 三路增量同步）与「图床上传」插件。 |
 
 **轻量核心，按需扩展**：核心内置只读的空间问答 Agent、本地 Agent CLI/MCP 控制接口与纯 Go `wazero` WASM 插件沙箱（支持权限确认、凭据隔离、远程市场 SHA-256 校验安装与本地 `.zip` 安装），官方插件独立托管于 [`Ciao1019/arcmd-plugins`](https://github.com/Ciao1019/arcmd-plugins) 按需下载，让编辑器核心始终纯粹轻快。详见[插件规范（英文）](docs/plugins.md)。
+
+**章节嵌入**：在独立段落输入 `![[设计笔记#架构]]`，或使用 `![[notes/设计笔记.md#架构]]`，即可原位只读显示该标题及其子章节，直到下一个同级或更高级标题。输入 `![[` 会补全已有文档，选定文档后输入 `#` 会列出该笔记的 1–6 级标题，选择标题后自动补全 `]]`。引用读取源笔记的当前内容（包括打开中的未保存修改），点击卡片来源可定位原文，也可在文件夹中显示源文件。保存时保留 Obsidian 嵌入语法；PDF 导出和思维导图同样展示章节内容。标题按可见文字匹配，重复标题取第一个；标题改名或源文件缺失时显示提示，循环引用或超过八层嵌套时停止展开。裸名称沿用双链的空间优先查找规则；跨空间同名笔记应避免歧义。
 
 ---
 
@@ -172,6 +174,8 @@ ArcMD 直接以标准 **`.md` Markdown** 作为主格式，编辑时在后台原
 | Linux | x64 | `.deb`、`.tar.gz`、Arch Linux `.pkg.tar.zst` |
 | Linux | ARM64 | `.deb`、`.tar.gz` |
 
+> macOS `.dmg`、Windows `.exe`/`.zip` 与 Linux `.tar.gz` 便携安装支持应用内签名自动更新；Linux `.deb` 与 Arch Linux `.pkg.tar.zst` 由系统包管理器管理，请通过包管理器（如 `dpkg`/`apt`、`pacman`）安装新包升级。
+
 ### 从源码运行
 
 需要 **Go 1.27.3** 或更高版本（开启 `GOTOOLCHAIN=auto` 时会自动下载对应工具链）：
@@ -191,7 +195,7 @@ ARCMD_HOME=/tmp/arcmd-dev CGO_ENABLED=0 go run ./cmd/arcmd
 构建原生应用安装包（详见[构建与发布指南](docs/building.md)）：
 
 ```sh
-CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo@v0.10.0 build
+CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo@v0.11.1 build
 ```
 
 ---
@@ -215,6 +219,10 @@ CGO_ENABLED=0 GOOS=windows go build ./...
 ```sh
 ARCMD_SNAPSHOT=/tmp/arcmd-shots CGO_ENABLED=0 go test -run Snapshot ./internal/app
 ```
+
+## 贡献者
+
+[![Ciao1019/ArcMD on GitRanks: contributors](https://gitranks.com/badge/repo/Ciao1019/ArcMD/contributors-wall.svg?rows=5)](https://gitranks.com/repo/Ciao1019/ArcMD)
 
 ## Star History
 

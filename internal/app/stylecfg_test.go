@@ -44,6 +44,8 @@ func TestStyleConfigMappingLightAndDark(t *testing.T) {
     "codeText": "#1F2937",
     "inlineCodeFill": "#EDE8DC",
     "inlineCodeText": "#9A3412",
+    "inlineTexFill": "#EFF6FF",
+    "texBlockFill": "#F2F7FF",
     "quoteBar": "#94A3B8"
   },
   "dark": {
@@ -63,6 +65,8 @@ func TestStyleConfigMappingLightAndDark(t *testing.T) {
     "codeText": "#E5E7EB",
     "inlineCodeFill": "#2A303C",
     "inlineCodeText": "#FDBA74",
+    "inlineTexFill": "#283552",
+    "texBlockFill": "#242F46",
     "quoteBar": "#4B5563"
   }
 }`
@@ -95,6 +99,9 @@ func TestStyleConfigMappingLightAndDark(t *testing.T) {
 	if lp.CodeFill != ui.Hex("#F3EFE6") || lp.CodeBorder != ui.Hex("#E2DAC9") || lp.CodeText != ui.Hex("#1F2937") || lp.InlineFill != ui.Hex("#EDE8DC") || lp.InlineText != ui.Hex("#9A3412") || lp.QuoteBar != ui.Hex("#94A3B8") {
 		t.Fatalf("light code/quote colors mismatch")
 	}
+	if lp.InlineTexFill != ui.Hex("#EFF6FF") || lp.TexBlockFill != ui.Hex("#F2F7FF") {
+		t.Fatal("light TeX colors mismatch")
+	}
 	if lp.HighlightDefault.R != 253 || lp.HighlightDefault.G != 230 || lp.HighlightDefault.B != 138 || lp.HighlightDefault.A == 0 {
 		t.Fatalf("light default highlight mismatch: %+v", lp.HighlightDefault)
 	}
@@ -106,6 +113,9 @@ func TestStyleConfigMappingLightAndDark(t *testing.T) {
 	}
 	if dp.HeadingText != ui.Hex("#93C5FD") || dp.BoldText != ui.Hex("#FDBA74") || dp.TableStripe != ui.Hex("#1E222B") || dp.HighlightDefault != ui.Hex("#FACC1566") {
 		t.Fatalf("dark page colors mismatch: heading=%+v bold=%+v stripe=%+v hl=%+v", dp.HeadingText, dp.BoldText, dp.TableStripe, dp.HighlightDefault)
+	}
+	if dp.InlineTexFill != ui.Hex("#283552") || dp.TexBlockFill != ui.Hex("#242F46") {
+		t.Fatal("dark TeX colors mismatch")
 	}
 
 	// Uncustomized fallback helpers stay untouched for PDF export and baseline tests.
@@ -138,7 +148,7 @@ func TestStyleConfigLiveReloadErrorResilienceAndRemoval(t *testing.T) {
 	}
 
 	// Live reload after 1500ms via Tester.Advance without goroutines or sleep.
-	writeWithMtime(`{"light": {"paper": "#EEF6FF"}, "tableAlign": "right"}`, 3*time.Second)
+	writeWithMtime(`{"light": {"paper": "#EEF6FF", "inlineTexFill": "#EDF4FF", "texBlockFill": "#F2F7FF"}, "tableAlign": "right"}`, 3*time.Second)
 	tt.Advance(styleConfigPollInterval + 50*time.Millisecond)
 	tt.Frame()
 	if got := a.documentTheme(false).Background; got != ui.Hex("#EEF6FF") {
@@ -146,6 +156,9 @@ func TestStyleConfigLiveReloadErrorResilienceAndRemoval(t *testing.T) {
 	}
 	if got := a.pageStyle(false).TableAlign; got != "right" {
 		t.Fatalf("reloaded TableAlign = %q; want right", got)
+	}
+	if page := a.pageStyle(false); page.InlineTexFill != ui.Hex("#EDF4FF") || page.TexBlockFill != ui.Hex("#F2F7FF") {
+		t.Fatal("TeX fills were not reloaded")
 	}
 
 	// Invalid JSON/color keeps previous valid config and surfaces error toast once per mtime.
@@ -175,6 +188,97 @@ func TestStyleConfigLiveReloadErrorResilienceAndRemoval(t *testing.T) {
 	if got := a.documentTheme(false).Background; got != ui.Hex("#FFFFFF") {
 		t.Fatalf("after removing style.json: paper = %+v; want #FFFFFF", got)
 	}
+	if page := a.pageStyle(false); page.InlineTexFill.A != 0 || page.TexBlockFill.A != 0 {
+		t.Fatal("TeX fills should be transparent without style.json")
+	}
+}
+
+func TestPortableStylePathRespectsArcMDHome(t *testing.T) {
+	t.Setenv("ARCMD_HOME", "")
+	portableBin := filepath.Join("/opt/ArcMD-portable", "arcmd")
+	if got, want := portableStylePathForExecutable(portableBin), filepath.Join("/opt/ArcMD-portable", prefs.StyleFileName); got != want {
+		t.Fatalf("portable style path = %q; want %q", got, want)
+	}
+
+	// Reject macOS .app bundles, system bin dirs, temp dirs, and ~/Downloads.
+	for _, unsafeBin := range []string{
+		"/Applications/ArcMD.app/Contents/MacOS/ArcMD",
+		"/usr/local/bin/arcmd",
+		"/usr/bin/arcmd",
+		filepath.Join(os.TempDir(), "arcmd-test-bin"),
+	} {
+		if got := portableStylePathForExecutable(unsafeBin); got != "" {
+			t.Fatalf("portableStylePathForExecutable(%q) = %q; want empty", unsafeBin, got)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dlBin := filepath.Join(home, "Downloads", "arcmd")
+		if got := portableStylePathForExecutable(dlBin); got != "" {
+			t.Fatalf("portableStylePathForExecutable(%q) = %q; want empty", dlBin, got)
+		}
+	}
+
+	t.Setenv("ARCMD_HOME", t.TempDir())
+	if got := portableStylePathForExecutable(portableBin); got != "" {
+		t.Fatalf("portable style path = %q with an isolated home; want empty", got)
+	}
+	if got := discoverPortableStylePath(); got != "" {
+		t.Fatalf("discoverPortableStylePath() = %q with ARCMD_HOME set; want empty", got)
+	}
+}
+
+func TestPortableStyleConfigOverridesUserConfig(t *testing.T) {
+	a, tt := newTestApp(t)
+	userPath := a.styleConfigPath()
+	portablePath := filepath.Join(t.TempDir(), prefs.StyleFileName)
+	a.styleCfg.portablePath = portablePath
+	mtime := time.Now().Truncate(time.Second)
+	writeStyle := func(path, data string, mtime time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertStyle := func(path, color string) {
+		t.Helper()
+		if got := a.styleConfigPath(); got != path {
+			t.Fatalf("selected style path = %q; want %q", got, path)
+		}
+		if got := a.documentTheme(false).Background; got != ui.Hex(color) {
+			t.Fatalf("active paper color = %+v; want %s", got, color)
+		}
+	}
+
+	const userStyle = `{"light":{"paper":"#FAF8F5"}}`
+	writeStyle(userPath, userStyle, mtime)
+	tt.Advance(styleConfigPollInterval + 50*time.Millisecond)
+	tt.Frame()
+	assertStyle(userPath, "#FAF8F5")
+
+	writeStyle(portablePath, `{"light":{"paper":"#EEF6FF"}}`, mtime.Add(2*time.Second))
+	tt.Advance(styleConfigPollInterval + 50*time.Millisecond)
+	tt.Frame()
+	assertStyle(portablePath, "#EEF6FF")
+
+	var openedPath string
+	a.styleCfg.openFile = func(path string) { openedPath = path }
+	a.openStyleConfigFile()
+	if openedPath != portablePath {
+		t.Fatalf("opened style path = %q; want %q", openedPath, portablePath)
+	}
+	if data, err := os.ReadFile(userPath); err != nil || string(data) != userStyle {
+		t.Fatalf("user style was not preserved: %q, %v", data, err)
+	}
+
+	if err := os.Remove(portablePath); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(styleConfigPollInterval + 50*time.Millisecond)
+	tt.Frame()
+	assertStyle(userPath, "#FAF8F5")
 }
 
 func TestStyleConfigOpenTemplateAndManualReloadControls(t *testing.T) {
@@ -189,6 +293,7 @@ func TestStyleConfigOpenTemplateAndManualReloadControls(t *testing.T) {
 	}
 
 	// Click 打开样式配置文件 in Settings -> Appearance.
+	a.setPaperPreset("sage")
 	a.openSettings(tabAppearance)
 	scrollSettingsTo(t, tt, "打开样式配置文件")
 	if err := tt.Click("打开样式配置文件"); err != nil {
@@ -207,6 +312,9 @@ func TestStyleConfigOpenTemplateAndManualReloadControls(t *testing.T) {
 	}
 	if a.styleCfg.active == nil || a.styleCfg.active.BoldWeight != 600 {
 		t.Fatalf("expected template loaded into active StyleConfig, got %+v", a.styleCfg.active)
+	}
+	if got := a.documentTheme(false).Background; got != ui.Hex("#F2F6F2") {
+		t.Fatalf("opening the starter style changed sage paper to %v", got)
 	}
 
 	// Edit style.json and trigger 重新载入样式配置 via Command Palette immediately (without waiting 1500ms).
@@ -412,6 +520,95 @@ func TestPaperPresetsSettingsPaletteDarkOverrideAndReset(t *testing.T) {
 	}
 }
 
+func TestPaperPresetSwitchWithCustomPaper(t *testing.T) {
+	a, tt := newTestApp(t)
+	a.setPaperPreset("sepia")
+	const style = `{"boldWeight":700,"light":{"paper":"#FFFFFF","accent":"#13579B"},"dark":{"paper":"#121212"}}`
+	if err := os.WriteFile(a.styleConfigPath(), []byte(style), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.reloadStyleConfigAction()
+	if got := a.documentTheme(false).Background; got != ui.Hex("#FFFFFF") {
+		t.Fatalf("loading the file should apply its custom background, got %v", got)
+	}
+
+	assertPaperPixel := func(label string, want ui.Color) {
+		t.Helper()
+		bounds, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %q", label)
+		}
+		x, y := bounds.X+bounds.W-20, bounds.Y+bounds.H-20
+		if label == "预览" {
+			x, y = bounds.X-5, bounds.Y+bounds.H/2 // Inside the sample sheet's padding.
+		}
+		got := tt.Image().RGBAAt(int(x), int(y))
+		if got.R != want.R || got.G != want.G || got.B != want.B {
+			t.Fatalf("%s background at %.0f,%.0f = %v, want %v", label, x, y, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		dark  bool
+		label string
+		paper string
+	}{
+		{false, "宣纸", "#F4ECD8"}, // Re-selecting the current preset must also work.
+		{true, "竹青", "#1B221E"},
+	} {
+		tt.SetDark(tc.dark)
+		a.openSettings(tabAppearance)
+		tt.Frame()
+		if err := tt.Click(tc.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		assertPaperPixel("预览", ui.Hex(tc.paper))
+		tt.Key(0, ui.KeyEscape)
+		tt.Frame()
+		assertPaperPixel("文档", ui.Hex(tc.paper))
+	}
+	if got := a.documentTheme(false).Accent; got != ui.Hex("#13579B") || a.pageStyle(false).BoldWeight != 700 {
+		t.Fatal("selecting paper lost other custom style fields")
+	}
+	saved, err := a.prefStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened := &App{cfg: a.cfg, prefs: saved}
+	if got := reopened.documentTheme(true).Background; got != ui.Hex("#1B221E") {
+		t.Fatalf("reopening lost the selected paper background: %v", got)
+	}
+	a.openSettings(tabAppearance)
+	tt.Frame()
+	if err := tt.Click("使用 style.json 中的纸面底色"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	assertPaperPixel("预览", ui.Hex("#121212"))
+}
+
+func TestStyleConfigCachesThemeAndPage(t *testing.T) {
+	a, _ := newTestApp(t)
+	light1 := a.documentTheme(false)
+	light2 := a.documentTheme(false)
+	if light1 != light2 {
+		t.Fatal("expected repeated documentTheme(false) to reuse cached *ui.Theme")
+	}
+	pg1 := a.pageStyle(false)
+	if !a.styleCfg.pageValid[0] {
+		t.Fatal("expected pageStyle(false) to populate style cache")
+	}
+	a.setPaperPreset("sepia")
+	light3 := a.documentTheme(false)
+	if light3 == light1 || light3.Background == light1.Background {
+		t.Fatal("expected setPaperPreset to invalidate cached documentTheme")
+	}
+	pg2 := a.pageStyle(false)
+	if pg2.Popover == pg1.Popover {
+		t.Fatal("expected setPaperPreset to invalidate cached pageStyle")
+	}
+}
+
 func TestPaperPresetSnapshot(t *testing.T) {
 	out := os.Getenv("ARCMD_PAPER_PRESETS_PNG")
 	if out == "" {
@@ -420,15 +617,16 @@ func TestPaperPresetSnapshot(t *testing.T) {
 	}
 	a, tt := newTestApp(t)
 	tt.SetSize(1280, 860)
-	a.setPaperPreset("sepia")
+	if err := os.WriteFile(a.styleConfigPath(), []byte(`{"light":{"paper":"#FFFFFF"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.checkStyleConfig(true)
 	a.openSettings(tabAppearance)
 	tt.Frame()
-	if r, ok := tt.Find("界面语言"); ok {
-		tt.Scroll(r.X+r.W/2, r.Y+140, 0, 150)
+	if err := tt.Click("宣纸"); err != nil {
+		t.Fatal(err)
 	}
-	for range 4 {
-		tt.Frame()
-	}
+	tt.Advance(200 * time.Millisecond)
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		t.Fatal(err)
 	}

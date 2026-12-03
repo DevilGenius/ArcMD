@@ -28,10 +28,11 @@ func (a *App) pickReplacementImage(d *document, id, expected string) {
 	isHTML := editor.IsHTMLURL(expected)
 	isEPUB := editor.IsEPUBURL(expected)
 	current := func() bool {
-		if d == nil || d.ed.ReadOnly || d.loadErr != nil || d.source || a.residentDocument(d.space.ID, d.rel) != d {
+		ed := d.activeRichEditor()
+		if d == nil || ed == nil || ed.ReadOnly || d.loadErr != nil || a.residentDocument(d.space.ID, d.rel) != d {
 			return false
 		}
-		for _, leaf := range d.ed.Doc.Leaves() {
+		for _, leaf := range ed.Doc.Leaves() {
 			if leaf.Block.ID == id {
 				return leaf.Block.Kind == "image" && leaf.Block.URL == expected
 			}
@@ -122,7 +123,7 @@ func (a *App) pickReplacementImage(d *document, id, expected string) {
 }
 
 func (a *App) revealImage(d *document, src string) {
-	file, err := d.localImage(src)
+	file, err := d.displayImage(src)
 	if err != nil {
 		return
 	}
@@ -148,18 +149,21 @@ func (a *App) revealImage(d *document, src string) {
 // the document and points the picture at it, as one step of its history.
 // The original file stays: other pictures may show it.
 func (a *App) cropImage(d *document, id, expected string, r image.Rectangle) {
-	if d == nil || d.ed.ReadOnly || d.loadErr != nil || d.source {
+	ed := d.activeRichEditor()
+	if d == nil || ed == nil || ed.ReadOnly || d.loadErr != nil {
 		return
 	}
-	full, err := d.localImage(expected)
+	full, err := d.displayImage(expected)
 	if err != nil {
 		a.notify("无法裁剪这张图片。%v", err)
 		return
 	}
-	data, err := os.ReadFile(full)
+	data, _, ok := readRegularImageFile(full, maxLocalImageBytes)
 	var src image.Image
-	if err == nil {
+	if ok {
 		src, _, err = image.Decode(bytes.NewReader(data))
+	} else {
+		err = errors.New("unreadable image")
 	}
 	if err != nil {
 		a.notify("无法裁剪这张图片。%v", err)
@@ -183,6 +187,8 @@ func (a *App) cropImage(d *document, id, expected string, r image.Rectangle) {
 			a.notify("裁剪图片失败。%v", err)
 			return
 		}
-		d.ed.ReplaceImage(id, expected, rel)
+		if active := d.activeRichEditor(); active != nil && !active.ReadOnly {
+			active.ReplaceImage(id, expected, rel)
+		}
 	})
 }

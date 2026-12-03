@@ -51,14 +51,14 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test ./...
+        run: go test -timeout 15m ./...
       - name: Validate workflow
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -color
       - name: Document Windows 32-bit limitation
         run: |
           {
             echo '### Platform support'
-            echo 'Windows 32-bit is not packaged: MyGo v0.10.0 selects its unsupported backend for windows/386. A successful cross-compile does not produce a working GUI.'
+            echo 'Windows 32-bit is not packaged: MyGo v0.11.1 selects its unsupported backend for windows/386. A successful cross-compile does not produce a working GUI.'
           } >> "$GITHUB_STEP_SUMMARY"
 
   package:
@@ -101,7 +101,7 @@ jobs:
         run: go test ./internal/vault
       - name: Test Windows platform behavior
         if: matrix.target == 'windows-amd64'
-        run: go test ./...
+        run: go test -timeout 20m ./...
       - name: Build and collect packages
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
@@ -147,6 +147,23 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  ci:
+    name: CI passed
+    if: always()
+    needs: [check, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require checks and all package targets
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          if [[ "$CHECK_RESULT" != success || "$PACKAGE_RESULT" != success ]]; then
+            echo "Checks: $CHECK_RESULT; packages: $PACKAGE_RESULT" >&2
+            exit 1
+          fi
 
   release:
     name: Publish GitHub release

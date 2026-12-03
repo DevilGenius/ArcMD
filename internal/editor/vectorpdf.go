@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Ciao1019/ArcMD/internal/document"
 	"github.com/Ciao1019/ArcMD/internal/mermaid"
@@ -100,7 +101,7 @@ func (e *Editor) ExportVectorPage(vp *pdf.VectorPage, o Options, top, bottom flo
 	vp.PushClip(0, float64(paperMargin)*sy, vp.Width, float64(bottom-top)*sy, 0)
 	e.exportVectorHeader(vp, o, top, bottom, sx, sy, sc, px, py, pw, ph)
 	e.exportVectorDecorations(vp, t, pg, top, bottom, sx, sy, sc, px, py, pw, ph)
-	e.exportVectorRows(vp, o, t, pg, top, bottom, tops, paperH, paperMargin, sx, sy, sc, px, py, pw, ph)
+	e.exportVectorRows(vp, o, t, pg, top, bottom, tops, paperH, paperMargin, 0, sx, sy, sc, px, py, pw, ph)
 	vp.PopClip()
 
 	footer := fmt.Sprintf("%d / %d", pageIdx+1, totalPages)
@@ -178,7 +179,7 @@ func (e *Editor) exportVectorDecorations(
 ) {
 	for i := 0; i < len(e.decorations); i++ {
 		d := *e.indexedDecoration(i)
-		if d.rect.Y+d.rect.H < top-2 || d.rect.Y > bottom+2 {
+		if d.rect.Y+d.rect.H < top-6 || d.rect.Y > bottom+6 {
 			continue
 		}
 		if d.kind == "raw" && e.isCommentRawID(d.id) {
@@ -186,17 +187,34 @@ func (e *Editor) exportVectorDecorations(
 		}
 		x, y, w, h := px(d.rect.X), py(d.rect.Y), pw(d.rect.W), ph(d.rect.H)
 		switch d.kind {
-		case "code", "raw":
+		case "code":
+			rad := 12 * sc
+			vp.FillRect(x, y, w, h, rad, pdfRGBA(pg.CodeFill))
+			const headerH = float32(36)
+			if d.rect.H > headerH+2 {
+				vp.PushClip(x, y, w, h, rad)
+				vp.FillRect(x, y, w, ph(headerH), 0, pdfRGBA(pg.CodeCard.HeaderFill))
+				vp.Line(x, py(d.rect.Y+headerH), x+w, py(d.rect.Y+headerH), 1*sc, pdfRGBA(pg.CodeCard.HeaderDivider), false)
+				vp.PopClip()
+			}
+			vp.StrokeRect(x, y, w, h, rad, 1*sc, pdfRGBA(pg.CodeBorder), false)
+			labelX := d.rect.X + 16
+			if d.rect.W >= 240 {
+				for di := 0; di < 3; di++ {
+					cx := px(d.rect.X + 19 + float32(di)*16)
+					cy := py(d.rect.Y + 18)
+					vp.DrawCircle(cx, cy, 4.5*sc, pdfRGBA(pg.CodeCard.DotRest), pdfRGBA(pg.CodeCard.DotRim), 0.75*sc)
+				}
+				labelX = d.rect.X + 64
+			}
+			label := CodeLanguageLabel(d.label)
+			vp.DrawText(label, px(labelX), py(d.rect.Y+22.5), 0, 12*sy, pdf.TextStyle{Family: pdf.FontSans, Bold: true}, pdfRGBA(pg.CodeCard.HeaderInk))
+			e.exportVectorLineNumbers(vp, d, pg, top, bottom, sx, sy, px, py)
+
+		case "raw":
 			vp.FillRect(x, y, w, h, 8*sc, pdfRGBA(pg.CodeFill))
 			vp.StrokeRect(x, y, w, h, 8*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
-			if d.kind == "code" {
-				label := languageLabel(d.label)
-				if label == "纯文本" || label == "Plain Text" || label == "" {
-					label = "Plain Text"
-				}
-				vp.DrawText(label, px(d.rect.X+16), py(d.rect.Y+22), 0, 14*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.Text))
-				e.exportVectorLineNumbers(vp, d, pg, top, bottom, sx, sy, px, py)
-			} else if d.label != "" {
+			if d.label != "" {
 				vp.DrawText(d.label, px(d.rect.X+20), py(d.rect.Y+20), 0, 11*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(pg.Caption))
 			}
 
@@ -236,7 +254,19 @@ func (e *Editor) exportVectorDecorations(
 				drawVectorCalloutIcon(vp, d.tone, px(icon.X+3), py(icon.Y+3), 18*sc, look.Icon)
 			}
 
+		case "block-bg":
+			if fill, ok := pg.CellFills[d.bg]; ok && fill.A > 0 {
+				bgRect, rad := blockBackgroundPaintRect(d.rect, 1, d.inColumn)
+				vp.FillRect(px(bgRect.X), py(bgRect.Y), pw(bgRect.W), ph(bgRect.H), float64(rad)*sc, pdfRGBA(fill))
+			}
+
 		case "quote":
+			if d.bg != "" {
+				if fill, ok := pg.CellFills[d.bg]; ok && fill.A > 0 {
+					bgRect, rad := blockBackgroundPaintRect(d.rect, 1, d.inColumn)
+					vp.FillRect(px(bgRect.X), py(bgRect.Y), pw(bgRect.W), ph(bgRect.H), float64(rad)*sc, pdfRGBA(fill))
+				}
+			}
 			vp.FillRect(x, y, 2*sx, h, 1*sc, pdfRGBA(pg.QuoteBar))
 
 		case "rule":
@@ -293,6 +323,14 @@ func (e *Editor) exportVectorLineNumbers(
 	text := r.leaf.Block.Text()
 	pos := 0
 	at := 0
+	numSize := float32(14)
+	gutterX := float32(36)
+	numCol := pg.Caption
+	if d.kind == "code" {
+		numSize = 12
+		gutterX = 38
+		numCol = pg.CodeCard.LineNumber
+	}
 	for i := 0; ; i++ {
 		nl := strings.IndexByte(text[pos:], '\n')
 		var line string
@@ -308,9 +346,9 @@ func (e *Editor) exportVectorLineNumbers(
 		}
 		if lineY+max(caret.H, 22) >= top-4 {
 			num := fmt.Sprintf("%d", i+1)
-			span := ui.Span{Text: num, Font: "monospace", Size: 14, Features: "tnum"}
-			w, _ := ui.ShapeRichText([]ui.Span{span}, ui.Font{Family: "monospace", Size: 14}, 0).Size()
-			vp.DrawText(num, px(d.rect.X+36-w), py(lineY+15), float64(w)*sx, 14*sy, pdf.TextStyle{Family: pdf.FontMono}, pdfRGBA(pg.Caption))
+			span := ui.Span{Text: num, Font: "monospace", Size: numSize, Features: "tnum"}
+			w, _ := ui.ShapeRichText([]ui.Span{span}, ui.Font{Family: "monospace", Size: numSize}, 0).Size()
+			vp.DrawText(num, px(d.rect.X+gutterX-w), py(lineY+15), float64(w)*sx, float64(numSize)*sy, pdf.TextStyle{Family: pdf.FontMono}, pdfRGBA(numCol))
 		}
 		if nl < 0 {
 			break
@@ -392,7 +430,7 @@ func drawVectorCalloutIcon(vp *pdf.VectorPage, tone string, x, y, size float64, 
 
 func (e *Editor) exportVectorRows(
 	vp *pdf.VectorPage, o Options, t *ui.Theme, pg Page,
-	top, bottom float32, tops []float32, paperH, paperMargin float32,
+	top, bottom float32, tops []float32, paperH, paperMargin, originX float32,
 	sx, sy, sc float64,
 	px, py, pw, ph func(float32) float64,
 ) {
@@ -402,6 +440,10 @@ func (e *Editor) exportVectorRows(
 			continue
 		}
 		if r.leaf.Block != nil && r.leaf.Block.Kind == "raw" && isHTMLCommentBlock(r.leaf.Block.Text()) {
+			continue
+		}
+		if r.noteSection != nil {
+			e.exportVectorNoteSection(vp, t, pg, r, top, bottom, tops, paperH, paperMargin, originX, sx, sy, sc, px, py, pw, ph)
 			continue
 		}
 		if r.picture != nil {
@@ -418,7 +460,7 @@ func (e *Editor) exportVectorRows(
 				msg := i18nErrorText(r.mathError, r.mathErr)
 				vp.DrawText(msg, px(r.rect.X+(r.rect.W-ew)/2), py(r.rect.Y+r.mathTop+14), pw(ew), 13*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.Danger))
 			} else if r.math != nil {
-				e.exportVectorFormula(vp, *r.math, r.rect.X+(r.rect.W-r.math.W*r.mathScale)/2, r.rect.Y+r.mathTop, r.mathScale, sx, sy, top, paperMargin, t)
+				e.exportVectorFormula(vp, *r.math, originX+r.rect.X+(r.rect.W-r.math.W*r.mathScale)/2, r.rect.Y+r.mathTop, r.mathScale, sx, sy, top, paperMargin, t)
 			}
 			if r.mathHidden {
 				continue
@@ -434,7 +476,7 @@ func (e *Editor) exportVectorRows(
 				}
 				vp.DrawText(msg, px(r.rect.X+(r.rect.W-ew)/2), py(r.rect.Y+r.mermaidTop+14), pw(ew), 13*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.Danger))
 			} else if r.mermaid != nil {
-				e.exportVectorMermaid(vp, *r.mermaid, r.rect.X+(r.rect.W-r.mermaid.W*r.mermaidScale)/2, r.rect.Y+r.mermaidTop, r.mermaidScale, sx, sy, sc, top, paperMargin, t, pg)
+				e.exportVectorMermaid(vp, *r.mermaid, originX+r.rect.X+(r.rect.W-r.mermaid.W*r.mermaidScale)/2, r.rect.Y+r.mermaidTop, r.mermaidScale, sx, sy, sc, top, paperMargin, t, pg)
 			}
 			if r.mermaidHidden {
 				continue
@@ -481,10 +523,52 @@ func (e *Editor) exportVectorRows(
 		if r.layout == nil {
 			continue
 		}
-		e.exportVectorAnnotations(vp, r, true, sx, sy, sc, top, paperMargin)
-		e.exportVectorRowText(vp, t, pg, r, top, bottom, tops, paperH, paperMargin, sx, sy, sc, px, py, pw, ph)
-		e.exportVectorAnnotations(vp, r, false, sx, sy, sc, top, paperMargin)
+		e.exportVectorAnnotations(vp, r, true, sx, sy, sc, top, paperMargin, originX)
+		e.exportVectorRowText(vp, o, t, pg, r, top, bottom, tops, paperH, paperMargin, originX, sx, sy, sc, px, py, pw, ph)
+		e.exportVectorAnnotations(vp, r, false, sx, sy, sc, top, paperMargin, originX)
 	}
+}
+
+func (e *Editor) exportVectorNoteSection(
+	vp *pdf.VectorPage, t *ui.Theme, pg Page, r row,
+	top, bottom float32, tops []float32, paperH, paperMargin, originX float32,
+	sx, sy, sc float64, px, py, pw, ph func(float32) float64,
+) {
+	box := r.rect
+	box.H -= 8
+	vp.FillRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, pdfRGBA(t.Background))
+	vp.PushClip(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc)
+	if pg.CodeCard.HeaderFill.A > 0 {
+		vp.FillRect(px(box.X), py(box.Y), pw(box.W), ph(36), 0, pdfRGBA(pg.CodeCard.HeaderFill))
+	}
+	vp.Line(px(box.X), py(box.Y+35.5), px(box.X+box.W), py(box.Y+35.5), 1*sc, pdfRGBA(pg.CodeBorder), false)
+	vp.DrawText(r.leaf.Block.URL, px(box.X+14), py(box.Y+22), 0, 12*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.TextMuted))
+	section := r.noteSection
+	if section.err != "" {
+		vp.DrawText(section.err, px(box.X+14), py(box.Y+56), 0, 13*sy, pdf.TextStyle{Family: pdf.FontSans}, pdfRGBA(t.TextMuted))
+		vp.PopClip()
+		vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
+		return
+	}
+	child := section.editor
+	if child == nil {
+		vp.PopClip()
+		vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
+		return
+	}
+	offsetY := box.Y + 36
+	childTop, childBottom := top-offsetY, bottom-offsetY
+	childTops := make([]float32, len(tops))
+	for index, pageTop := range tops {
+		childTops[index] = pageTop - offsetY
+	}
+	childPX := func(x float32) float64 { return px(x + box.X) }
+	childPY := func(y float32) float64 { return py(y + offsetY) }
+	child.exportVectorHeader(vp, section.options, childTop, childBottom, sx, sy, sc, childPX, childPY, pw, ph)
+	child.exportVectorDecorations(vp, t, child.page, childTop, childBottom, sx, sy, sc, childPX, childPY, pw, ph)
+	child.exportVectorRows(vp, section.options, t, child.page, childTop, childBottom, childTops, paperH, paperMargin, originX+box.X, sx, sy, sc, childPX, childPY, pw, ph)
+	vp.PopClip()
+	vp.StrokeRect(px(box.X), py(box.Y), pw(box.W), ph(box.H), 10*sc, 1*sc, pdfRGBA(pg.CodeBorder), false)
 }
 
 func i18nErrorText(_ *ui.TextLayout, msg string) string { return msg }
@@ -518,6 +602,9 @@ func (e *Editor) exportVectorImage(
 				})
 			}, max(1, int(math.Ceil(float64(fb.W)))), max(1, int(math.Ceil(float64(fb.H)))), 2)
 		}
+	}
+	if raw == nil && f.resource.HasValidSVG() {
+		raw = rasterizeSVGForPDF(f.resource, fb.W, fb.H, t)
 	}
 	if raw != nil {
 		vp.DrawImage(raw, px(fb.X), py(fb.Y), pw(fb.W), ph(fb.H), 8*sc)
@@ -586,6 +673,9 @@ func (e *Editor) exportVectorFormula(
 	sc := min(sx, sy) * float64(scale)
 	px := func(x float32) float64 { return float64(docX+x*scale) * sx }
 	py := func(y float32) float64 { return float64(docY+(box.Ascent+y)*scale-top+paperMargin) * sy }
+	drawRule := func(x, y, w, h float32) {
+		vp.FillRect(px(x), py(y), float64(w*scale)*sx, float64(h*scale)*sy, 0, pdfRGBA(t.Text))
+	}
 	for _, op := range box.Ops {
 		switch op.Kind {
 		case "text":
@@ -594,12 +684,46 @@ func (e *Editor) exportVectorFormula(
 				col = t.Danger
 			}
 			st := pdf.TextStyle{Family: pdf.FontMath, Bold: op.Bold, Italic: op.Italic}
-			if op.Italic {
+			if op.Face == tex.FaceAMS {
+				st.Family = pdf.FontMathAMS
+			} else if op.Italic {
 				st.Family = pdf.FontMathItalic
 			}
-			vp.DrawText(op.Text, px(op.X), py(op.Y), 0, float64(op.Size*scale)*sy, st, pdfRGBA(col))
+			if op.Unicode != 0 {
+				glyph, _ := utf8.DecodeRuneInString(op.Text)
+				vp.DrawMappedGlyph(glyph, op.Unicode, px(op.X), py(op.Y), float64(op.Size*scale)*sy, st, pdfRGBA(col))
+			} else {
+				vp.DrawText(op.Text, px(op.X), py(op.Y), 0, float64(op.Size*scale)*sy, st, pdfRGBA(col))
+			}
 		case "rule":
-			vp.FillRect(px(op.X), py(op.Y), float64(op.W*scale)*sx, float64(op.H*scale)*sy, 0, pdfRGBA(t.Text))
+			drawRule(op.X, op.Y, op.W, op.H)
+		case "dash-h", "dash-v":
+			op.DashRects(drawRule)
+		case "frame":
+			w := float64(op.W*scale) * sx
+			h := float64(op.H*scale) * sy
+			if w <= 0 || h <= 0 {
+				continue
+			}
+			stroke := min(max(0.5, float64(op.Width)*sc), min(w, h)/2)
+			vp.StrokeRect(px(op.X)+stroke/2, py(op.Y)+stroke/2, max(0, w-stroke), max(0, h-stroke), 0, stroke, pdfRGBA(t.Text), false)
+		case "outline":
+			segs := make([]pdf.PathSegment, 0, len(op.Outline))
+			for _, step := range op.Outline {
+				x, y := px(op.X+step.P[0]), py(op.Y+step.P[1])
+				switch step.Verb {
+				case tex.PathMove:
+					segs = append(segs, pdf.PathSegment{Op: 0, X0: x, Y0: y})
+				case tex.PathLine:
+					segs = append(segs, pdf.PathSegment{Op: 1, X0: x, Y0: y})
+				case tex.PathCurve:
+					segs = append(segs, pdf.PathSegment{Op: 3, X0: px(op.X + step.C1[0]), Y0: py(op.Y + step.C1[1]),
+						X1: px(op.X + step.C2[0]), Y1: py(op.Y + step.C2[1]), X2: x, Y2: y})
+				case tex.PathClose:
+					segs = append(segs, pdf.PathSegment{Op: 4})
+				}
+			}
+			vp.DrawPath(segs, pdfRGBA(t.Text), [4]uint8{}, 0, false)
 		case "path":
 			if len(op.Points) < 2 {
 				continue
@@ -910,9 +1034,26 @@ type spanSeg struct {
 	span       ui.Span
 }
 
+func rasterizeSVGForPDF(res ImageResource, w, h float32, t *ui.Theme) image.Image {
+	dark := t != nil && t.Dark
+	svg := res.SVGFor(dark)
+	if svg == nil || !(w > 0 && h > 0) || math.IsNaN(float64(w)) || math.IsNaN(float64(h)) || math.IsInf(float64(w), 0) || math.IsInf(float64(h), 0) {
+		return nil
+	}
+	scale := min(2.0, 4096.0/max(float64(w), float64(h)))
+	pw := max(1, min(4096, int(math.Ceil(float64(w)*scale))))
+	ph := max(1, min(4096, int(math.Ceil(float64(h)*scale))))
+	ink := stdcolor.NRGBA{A: 255}
+	if t != nil {
+		s := t.Text.SRGB()
+		ink = stdcolor.NRGBA{R: s.R, G: s.G, B: s.B, A: s.A}
+	}
+	return svg.Image(pw, ph, ink)
+}
+
 func (e *Editor) exportVectorRowText(
-	vp *pdf.VectorPage, t *ui.Theme, pg Page, r row,
-	top, bottom float32, tops []float32, paperH, paperMargin float32,
+	vp *pdf.VectorPage, o Options, t *ui.Theme, pg Page, r row,
+	top, bottom float32, tops []float32, paperH, paperMargin, originX float32,
 	sx, sy, sc float64,
 	px, py, pw, ph func(float32) float64,
 ) {
@@ -963,7 +1104,12 @@ func (e *Editor) exportVectorRowText(
 				for _, rc := range r.layout.SelectionRects(ui.TextInputRange{Start: sub[0], End: sub[1]}) {
 					rx, ry, rw, rh := rc.X, rc.Y, rc.W, rc.H
 					rad := float64(sg.span.Radius) * sc
-					if sg.span.Radius > 0 {
+					if sg.span.PaddingX > 0 || sg.span.PaddingStart > 0 {
+						pl := max(sg.span.PaddingX, 0) + max(sg.span.PaddingStart, 0)
+						pr := max(sg.span.PaddingX, 0)
+						rx -= pl
+						rw += pl + pr
+					} else if sg.span.Radius > 0 {
 						rx -= 1.5
 						rw += 3
 					}
@@ -1053,42 +1199,80 @@ func (e *Editor) exportVectorRowText(
 		}
 	}
 
-	// Render inline objects (inline math, footnote refs, sup/sub scripts).
-	for _, o := range r.layout.objects {
-		if r.y+o.rect.Y+o.rect.H < top-2 || r.y+o.rect.Y > bottom+2 {
+	// Render inline objects (inline images, inline math, footnote refs, sup/sub scripts).
+	for _, obj := range r.layout.objects {
+		if r.y+obj.rect.Y+obj.rect.H < top-2 || r.y+obj.rect.Y > bottom+2 {
 			continue
 		}
-		if o.box != nil {
-			e.exportVectorFormula(vp, *o.box, r.x+o.rect.X+2, r.y+o.rect.Y, o.scale, sx, sy, top, paperMargin, t)
+		if obj.hasImage {
+			padY := float32(0)
+			if obj.imgH >= 20 && obj.rect.H > obj.imgH {
+				padY = (obj.rect.H - obj.imgH) / 2
+			}
+			ox := r.x - scrollX + obj.rect.X
+			oy := r.y + obj.rect.Y + padY
+			oh := max(1, obj.rect.H-2*padY)
+			var raw image.Image
+			if o.LoadRawImage != nil {
+				raw = o.LoadRawImage(obj.image.URL)
+			}
+			if raw == nil && obj.imageRes.Bitmap != nil {
+				iw, ih := obj.imageRes.Bitmap.Size()
+				if iw > 0 && ih > 0 {
+					raw = ui.Render(func(c *ui.Context) {
+						ui.Box(c).Fill().Draw(func(p *ui.Painter, rect ui.Rect) {
+							p.Image(obj.imageRes.Bitmap, rect, ui.Contain)
+						})
+					}, max(1, int(math.Ceil(float64(obj.rect.W)))), max(1, int(math.Ceil(float64(oh)))), 2)
+				}
+			}
+			if raw == nil && obj.imageRes.HasValidSVG() {
+				raw = rasterizeSVGForPDF(obj.imageRes, obj.rect.W, oh, t)
+			}
+			if raw != nil {
+				vp.DrawImage(raw, px(ox), py(oy), pw(obj.rect.W), ph(oh), 0)
+			} else {
+				alt := strings.TrimSpace(obj.image.Alt)
+				if alt == "" {
+					alt = imageName(obj.image.URL)
+				}
+				if alt != "" {
+					vp.DrawText(alt, px(ox+4), py(oy+oh*0.72), pw(max(1, obj.rect.W-8)), float64(max(10, font.Size*0.78))*sy, pdfTextStyleFor(font, ui.Span{}), pdfRGBA(pg.Caption))
+				}
+			}
 			continue
 		}
-		if o.label != nil {
+		if obj.box != nil {
+			e.exportVectorFormula(vp, *obj.box, originX+r.x+obj.rect.X+2, r.y+obj.rect.Y, obj.scale, sx, sy, top, paperMargin, t)
+			continue
+		}
+		if obj.label != nil {
 			col := t.Accent
-			if o.script {
+			if obj.script {
 				col = t.Text
 			}
 			labelText := ""
-			if o.note != "" {
-				if n, ok := e.notes[o.note]; ok {
+			if obj.note != "" {
+				if n, ok := e.notes[obj.note]; ok {
 					labelText = fmt.Sprint(n.number)
 				}
-			} else if o.end > o.start {
-				bStart := ui.UTF16ByteOffset(blockText, o.start)
-				bEnd := ui.UTF16ByteOffset(blockText, o.end)
+			} else if obj.end > obj.start {
+				bStart := ui.UTF16ByteOffset(blockText, obj.start)
+				bEnd := ui.UTF16ByteOffset(blockText, obj.end)
 				labelText = blockText[bStart:bEnd]
 			}
 			if labelText == "" {
 				continue
 			}
 			base := float32(font.Size * 0.72)
-			if lines := o.label.Lines(); len(lines) > 0 {
+			if lines := obj.label.Lines(); len(lines) > 0 {
 				base = lines[0].Baseline
 			}
-			ox := r.x - scrollX + o.rect.X
-			if !o.script {
+			ox := r.x - scrollX + obj.rect.X
+			if !obj.script {
 				ox += 2
 			}
-			vp.DrawText(labelText, px(ox), py(r.y+o.rect.Y+base), pw(o.rect.W), float64(font.Size*0.72)*sy, pdfTextStyleFor(font, ui.Span{}), pdfRGBA(col))
+			vp.DrawText(labelText, px(ox), py(r.y+obj.rect.Y+base), pw(obj.rect.W), float64(font.Size*0.72)*sy, pdfTextStyleFor(font, ui.Span{}), pdfRGBA(col))
 		}
 	}
 
@@ -1117,8 +1301,8 @@ func (e *Editor) exportVectorRowText(
 						tp, ty := docYToPDFPage(targetY, tops, paperH, paperMargin, vp.Height)
 						vp.AddLinkDest(lx, ly, lw, lh, tp, ty)
 					}
-				} else {
-					vp.AddLinkURI(lx, ly, lw, lh, run.Style.Link)
+				} else if safeLinkURL(run.Style.Link) {
+					vp.AddLinkURI(lx, ly, lw, lh, strings.TrimSpace(run.Style.Link))
 				}
 			}
 		}
@@ -1283,7 +1467,7 @@ func (e *Editor) drawEmojiSprite(vp *pdf.VectorPage, emoji string, size float32,
 
 func (e *Editor) exportVectorAnnotations(
 	vp *pdf.VectorPage, r row, under bool,
-	sx, sy, sc float64, top, paperMargin float32,
+	sx, sy, sc float64, top, paperMargin, originX float32,
 ) {
 	if r.leaf.Block == nil || r.leaf.Block.Kind == "code" || r.leaf.Block.Kind == "math" || r.leaf.Block.Kind == "raw" {
 		return
@@ -1296,7 +1480,7 @@ func (e *Editor) exportVectorAnnotations(
 	if size <= 0 {
 		size = 16
 	}
-	px := func(v float32) float64 { return float64(v) * sx }
+	px := func(v float32) float64 { return float64(v+originX) * sx }
 	py := func(v float32) float64 { return float64(v-top+paperMargin) * sy }
 	for _, run := range runs {
 		look, ok := lookOf(run.variant)

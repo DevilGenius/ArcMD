@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	model "github.com/Ciao1019/ArcMD/internal/document"
+	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo/ui"
 )
@@ -444,7 +446,7 @@ func TestSourceModeSplitPreviewLiveSyncAndSwap(t *testing.T) {
 		t.Fatal("swap button should stay hidden when split preview is closed")
 	}
 
-	// Click "分栏预览" -> left rendered preview, right source editor.
+	// Click "分栏预览" -> left editable rendered pane, right source editor.
 	if err := tt.Click("分栏预览"); err != nil {
 		t.Fatal(err)
 	}
@@ -452,8 +454,23 @@ func TestSourceModeSplitPreviewLiveSyncAndSwap(t *testing.T) {
 	if !a.doc.sourceSplit || a.doc.sourcePreviewEd == nil {
 		t.Fatalf("split preview did not open: split=%v ed=%v", a.doc.sourceSplit, a.doc.sourcePreviewEd)
 	}
+	if a.doc.sourcePreviewEd.ReadOnly {
+		t.Fatal("rendered split pane should be editable when document is unlocked")
+	}
+	// Locking document read-only locks both panes; unlocking restores editability.
+	if err := tt.Click("锁定文档（只读）"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if !a.doc.sourcePreviewEd.ReadOnly {
-		t.Fatal("rendered preview pane should be read-only")
+		t.Fatal("rendered split pane should respect document read-only lock")
+	}
+	if err := tt.Click("解除只读"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.doc.sourcePreviewEd.ReadOnly {
+		t.Fatal("rendered split pane did not unlock with document")
 	}
 	prevRect, ok := tt.Find("文档")
 	if !ok {
@@ -596,5 +613,580 @@ func TestSourceModeSplitSnapshot(t *testing.T) {
 			}
 			writePNG(t, filepath.Join(dir, tc.name+".png"), tt.Image())
 		})
+	}
+
+	// Render mutual click-to-flash snapshots in both panes for visual inspection.
+	t.Run("source-split-flash-preview", func(t *testing.T) {
+		a, tt := newTestApp(t)
+		tt.SetSize(1360, 860)
+		if err := vault.Write(root(a), "SplitFlash.md", sample); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshTree()
+		a.open("SplitFlash.md")
+		a.toggleSource()
+		a.toggleSourceSplit(a.doc)
+		a.prefs.SourceSplitSwapped = true
+		for range 4 {
+			tt.Frame()
+		}
+		// Click on the callout line in source -> flashes rendered callout on the right.
+		srcRect, ok := tt.Find("Markdown 源码编辑器")
+		if !ok {
+			t.Fatal("missing source editor")
+		}
+		calloutLine := strings.Count(sample[:strings.Index(sample, "> [!TIP]")], "\n")
+		y := srcRect.Y + 14 + a.doc.sourceLines.Top(calloutLine) + 8
+		tt.ClickAt(srcRect.X+60, y)
+		for range 3 {
+			tt.Frame()
+		}
+		writePNG(t, filepath.Join(dir, "source-split-flash-preview.png"), tt.Image())
+	})
+
+	t.Run("source-split-flash-code", func(t *testing.T) {
+		a, tt := newTestApp(t)
+		tt.SetSize(1360, 860)
+		if err := vault.Write(root(a), "SplitFlashCode.md", sample); err != nil {
+			t.Fatal(err)
+		}
+		a.refreshTree()
+		a.open("SplitFlashCode.md")
+		a.toggleSource()
+		a.toggleSourceSplit(a.doc)
+		a.prefs.SourceSplitSwapped = true
+		for range 4 {
+			tt.Frame()
+		}
+		// Click on the rendered callout on the right -> flashes the 2 callout lines in source on the left.
+		prevRect, ok := tt.Find("文档")
+		if !ok {
+			t.Fatal("missing rendered editor")
+		}
+		var calloutLeafStart int
+		for _, b := range a.doc.sourcePreviewEd.Doc.Blocks {
+			if b.Kind == "callout" {
+				if lf, ok := a.doc.sourcePreviewEd.Engine.LeafByID(b.ID); ok {
+					calloutLeafStart = lf.Start
+				}
+				break
+			}
+		}
+		cr, _, ok := a.doc.sourcePreviewEd.BoundsForRange(ui.TextInputRange{Start: calloutLeafStart, End: calloutLeafStart})
+		if !ok {
+			t.Fatal("missing callout bounds")
+		}
+		tt.ClickAt(prevRect.X+cr.X+24, prevRect.Y+cr.Y-a.doc.sourcePreviewEd.Scroll.Y+8)
+		for range 3 {
+			tt.Frame()
+		}
+		writePNG(t, filepath.Join(dir, "source-split-flash-code.png"), tt.Image())
+	})
+}
+
+func TestSourceModeToggleLocatesCurrentLineAcrossTriggers(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("---\ntitle: Long Non-Canonical\n---\n\n")
+	b.WriteString("# Heading After Frontmatter ##\n\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&b, "* star bullet %02d with _italic_ text\n", i)
+	}
+	b.WriteString("\n|ColA|ColB|\n|---|---|\n|Row1|Val1|\n|RowTarget|ValTarget|\n\n")
+	b.WriteString("~~~go\nfunc lineOne() {\n    targetCodeLine()\n}\n~~~\n\n")
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&b, "Paragraph %02d with __bold__ text.\n\n", i)
+	}
+	b.WriteString("```broken\nunclosed line 1\nunclosed target line\n")
+	raw := b.String()
+
+	lineOf := func(needle string) int {
+		idx := strings.Index(raw, needle)
+		if idx < 0 {
+			t.Fatalf("missing %q", needle)
+		}
+		return 1 + strings.Count(raw[:idx], "\n")
+	}
+	wantTableLine := lineOf("|RowTarget|ValTarget|")
+	wantCodeLine := lineOf("targetCodeLine()")
+	wantBrokenLine := lineOf("unclosed target line")
+	wantFirstHeadingLine := lineOf("# Heading After Frontmatter ##")
+
+	a, tt := newTestApp(t)
+	tt.SetSize(1240, 760)
+	if err := vault.Write(root(a), "Locate.md", raw); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("Locate.md")
+	tt.Frame()
+
+	// 1. Block 0 after YAML frontmatter via ⇧⌘M must jump to the heading line, not line 1.
+	focusDocument(a, tt)
+	leaf0, _ := a.doc.ed.Engine.LeafByID(a.doc.ed.Doc.Blocks[0].ID)
+	a.doc.ed.SetSelection(leaf0.Start, leaf0.Start)
+	tt.Frame()
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	for range 4 {
+		tt.Frame()
+	}
+	if !a.doc.source {
+		t.Fatal("⇧⌘M did not enter source mode")
+	}
+	if line, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret); line != wantFirstHeadingLine {
+		t.Fatalf("block 0 after frontmatter landed on line %d, want %d", line, wantFirstHeadingLine)
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+
+	// 2. Compact table row 2 cell 2 via ⇧⌘M: caret lands on exact table row, scrolls into view, and accepts typing there!
+	var tblBlk *model.Block
+	for _, blk := range a.doc.ed.Doc.Blocks {
+		if blk.Kind == "table" {
+			tblBlk = blk
+			break
+		}
+	}
+	if tblBlk == nil {
+		t.Fatal("missing table block")
+	}
+	cell := tblBlk.Children[2].Children[1]
+	cellLeaf, ok := a.doc.ed.Engine.LeafByID(cell.ID)
+	if !ok {
+		t.Fatal("missing table cell leaf")
+	}
+	a.doc.ed.RevealBlock(tblBlk.ID)
+	tt.Frame()
+	a.doc.ed.SetSelection(cellLeaf.Start, cellLeaf.Start)
+	tt.Frame()
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	for range 4 {
+		tt.Frame()
+	}
+	gotLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret)
+	if gotLine != wantTableLine {
+		t.Fatalf("compact table caret landed on line %d, want %d", gotLine, wantTableLine)
+	}
+	if a.doc.previewScroll.Y <= 0 {
+		t.Fatalf("source editor did not scroll down to table line %d: scrollY=%v", wantTableLine, a.doc.previewScroll.Y)
+	}
+	// Target line should sit comfortably in the upper portion of the viewport (not pinned to line 1 or clipped off-screen).
+	if lineTop := a.doc.sourceLines.Top(wantTableLine - 1); lineTop < a.doc.previewScroll.Y || lineTop > a.doc.previewScroll.Y+420 {
+		t.Fatalf("table line %d top=%v not positioned near upper viewport (scrollY=%v)", wantTableLine, lineTop, a.doc.previewScroll.Y)
+	}
+	// Verify live keyboard typing inserts at the exact target line (focus + live TextArea caret).
+	tt.Type("X")
+	tt.Frame()
+	lines := strings.Split(a.doc.preview, "\n")
+	if !strings.Contains(lines[wantTableLine-1], "X") {
+		t.Fatalf("typing after ⇧⌘M did not land on line %d: got %q", wantTableLine, lines[wantTableLine-1])
+	}
+	// Undo the marker edit and verify split preview syncs directly to the compact table block.
+	tt.Key(ui.Cmd, ui.KeyZ)
+	tt.Frame()
+	a.toggleSourceSplit(a.doc)
+	for range 3 {
+		tt.Frame()
+	}
+	if a.doc.sourcePreviewEd == nil || a.doc.sourcePreviewEd.Scroll.Y <= 0 {
+		t.Fatalf("split preview did not scroll to compact table block: ed=%v scrollY=%v", a.doc.sourcePreviewEd, func() float32 {
+			if a.doc.sourcePreviewEd == nil {
+				return -1
+			}
+			return a.doc.sourcePreviewEd.Scroll.Y
+		}())
+	}
+	a.toggleSourceSplit(a.doc)
+	tt.Frame()
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+
+	// 3. Tilde code block line 2 via "⋯" more menu -> "源码".
+	var codeBlk *model.Block
+	for _, blk := range a.doc.ed.Doc.Blocks {
+		if blk.Kind == "code" && strings.Contains(blk.Text(), "targetCodeLine") {
+			codeBlk = blk
+			break
+		}
+	}
+	if codeBlk == nil {
+		t.Fatal("missing tilde code block")
+	}
+	codeLeaf, _ := a.doc.ed.Engine.LeafByID(codeBlk.ID)
+	codePos := strings.Index(codeBlk.Text(), "targetCodeLine")
+	a.doc.ed.RevealBlock(codeBlk.ID)
+	tt.Frame()
+	a.doc.ed.SetSelection(codeLeaf.Start+model.Len(codeBlk.Text()[:codePos]), codeLeaf.Start+model.Len(codeBlk.Text()[:codePos]))
+	tt.Frame()
+	if err := tt.Click("更多"); err != nil {
+		t.Fatalf("click 更多: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Markdown 源码模式"); err != nil {
+		t.Fatalf("click Markdown 源码模式 in more menu: %v", err)
+	}
+	for range 4 {
+		tt.Frame()
+	}
+	if !a.doc.source {
+		t.Fatal("more menu did not enter source mode")
+	}
+	if gotLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret); gotLine != wantCodeLine {
+		t.Fatalf("more menu -> tilde code line landed on line %d, want %d", gotLine, wantCodeLine)
+	}
+	// Verify header status bar reports the target line and live typing works immediately.
+	if !tt.HasText(fmt.Sprintf("第 %d 行", wantCodeLine)) {
+		t.Fatalf("header status bar does not report 第 %d 行; texts=%q", wantCodeLine, tt.Texts())
+	}
+	tt.Type("Y")
+	tt.Frame()
+	lines = strings.Split(a.doc.preview, "\n")
+	if !strings.Contains(lines[wantCodeLine-1], "Y") {
+		t.Fatalf("typing after more-menu source switch did not land on line %d: got %q", wantCodeLine, lines[wantCodeLine-1])
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	tt.Frame()
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+
+	// 4. Unclosed broken code fence at bottom via toolbar button "源码模式" (when enabled) / palette.
+	var brokenBlk *model.Block
+	for _, blk := range a.doc.ed.Doc.Blocks {
+		if blk.Kind == "code" && strings.Contains(blk.Text(), "unclosed target line") {
+			brokenBlk = blk
+			break
+		}
+	}
+	if brokenBlk == nil {
+		t.Fatal("missing broken unclosed code block")
+	}
+	brokenLeaf, _ := a.doc.ed.Engine.LeafByID(brokenBlk.ID)
+	brokenPos := strings.Index(brokenBlk.Text(), "unclosed target line")
+	a.doc.ed.RevealBlock(brokenBlk.ID)
+	tt.Frame()
+	a.doc.ed.SetSelection(brokenLeaf.Start+model.Len(brokenBlk.Text()[:brokenPos]), brokenLeaf.Start+model.Len(brokenBlk.Text()[:brokenPos]))
+	tt.Frame()
+	// Open command palette and run "Markdown 源码模式".
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	tt.Type("Markdown 源码模式")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	for range 4 {
+		tt.Frame()
+	}
+	if !a.doc.source {
+		t.Fatal("command palette did not enter source mode")
+	}
+	if gotLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret); gotLine != wantBrokenLine {
+		t.Fatalf("palette -> unclosed broken code line landed on line %d, want %d", gotLine, wantBrokenLine)
+	}
+	tt.Type("Z")
+	tt.Frame()
+	lines = strings.Split(a.doc.preview, "\n")
+	if !strings.Contains(lines[wantBrokenLine-1], "Z") {
+		t.Fatalf("typing after palette source switch did not land on line %d: got %q", wantBrokenLine, lines[wantBrokenLine-1])
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	tt.Frame()
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+
+	// 5. Custom toolbar "源码模式" button preserves current caret line after mouse click.
+	a.setToolbarItems([]string{"source"})
+	tt.Frame()
+	a.doc.ed.RevealBlock(codeBlk.ID)
+	tt.Frame()
+	a.doc.ed.SetSelection(codeLeaf.Start+model.Len(codeBlk.Text()[:codePos]), codeLeaf.Start+model.Len(codeBlk.Text()[:codePos]))
+	tt.Frame()
+	if err := tt.Click("源码模式"); err != nil {
+		t.Fatalf("click 源码模式 toolbar button: %v", err)
+	}
+	for range 4 {
+		tt.Frame()
+	}
+	if !a.doc.source {
+		t.Fatal("toolbar 源码模式 button did not enter source mode")
+	}
+	if gotLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret); gotLine != wantCodeLine {
+		t.Fatalf("toolbar button -> code line landed on line %d, want %d", gotLine, wantCodeLine)
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+
+	// 6. Scrolled-down viewport with caret left at top (read-only browsing): lands on visible block, not line 1.
+	a.doc.ed.SetSelection(0, 0)
+	a.doc.ed.ScrollToBlock(brokenBlk.ID)
+	for range 3 {
+		tt.Frame()
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	for range 4 {
+		tt.Frame()
+	}
+	if gotLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret); gotLine < wantCodeLine {
+		t.Fatalf("scrolled viewport without moving caret landed on line %d, expected visible block >= %d", gotLine, wantCodeLine)
+	}
+}
+
+func TestSourceModeSplitBidirectionalEditUndoAndSave(t *testing.T) {
+	a, tt := newTestApp(t)
+	tt.SetSize(1280, 820)
+	// Include non-canonical '* ' bullet so we verify unedited raw chunks stay intact.
+	orig := "# BiEdit Title\n\n* keep star bullet\n\nEditable paragraph.\n"
+	if err := vault.Write(root(a), "BiEdit.md", orig); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("BiEdit.md")
+	tt.Frame()
+
+	// Enter source mode and open split view.
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+	if err := tt.Click("分栏预览"); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		tt.Frame()
+	}
+
+	// 1. Click into the live rendered pane and type text directly!
+	ed := a.doc.sourcePreviewEd
+	if ed == nil || ed.ReadOnly {
+		t.Fatalf("expected editable split rendered editor, got %+v", ed)
+	}
+	var paraID string
+	for _, b := range ed.Doc.Blocks {
+		if b.Kind == "paragraph" && strings.Contains(b.Text(), "Editable paragraph.") {
+			paraID = b.ID
+			break
+		}
+	}
+	if paraID == "" {
+		t.Fatal("missing target paragraph in split rendered editor")
+	}
+	leaf, ok := ed.Engine.LeafByID(paraID)
+	if !ok {
+		t.Fatal("missing paragraph leaf")
+	}
+	prevRect, ok := tt.Find("文档")
+	if !ok {
+		t.Fatal("missing rendered surface")
+	}
+	tt.ClickAt(prevRect.X+80, prevRect.Y+40)
+	tt.Frame()
+	ed.SetSelection(leaf.End, leaf.End)
+	tt.Frame()
+	tt.Type(" RichAdded")
+	for range 3 {
+		tt.Frame()
+	}
+	if !strings.Contains(a.doc.preview, "Editable paragraph. RichAdded") {
+		t.Fatalf("editing rendered pane did not sync back to source buffer:\n%q", a.doc.preview)
+	}
+	if !strings.Contains(a.doc.preview, "* keep star bullet") {
+		t.Fatalf("editing rendered pane lost unedited raw formatting:\n%q", a.doc.preview)
+	}
+	if !a.doc.dirty() || !tt.HasText("已修改") {
+		t.Fatalf("rendered-pane edit did not mark document dirty: dirty=%v", a.doc.dirty())
+	}
+
+	// Undo & Redo inside rendered pane sync immediately to source buffer.
+	ed.Undo()
+	for range 2 {
+		tt.Frame()
+	}
+	if strings.Contains(a.doc.preview, "RichAdded") {
+		t.Fatalf("undo in rendered pane did not revert source buffer: %q", a.doc.preview)
+	}
+	ed.Redo()
+	for range 2 {
+		tt.Frame()
+	}
+	if !strings.Contains(a.doc.preview, "Editable paragraph. RichAdded") {
+		t.Fatalf("redo in rendered pane did not restore source buffer: %q", a.doc.preview)
+	}
+
+	// 2. Now click over to the source pane, append a new section, and verify rendered pane updates.
+	if err := tt.Click("Markdown 源码编辑器"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	a.doc.preview += "\n## FromSourcePane\n"
+	tt.Frame()
+	tt.Advance(sourcePreviewDebounce + 30*time.Millisecond)
+	tt.Frame()
+	foundHeading := false
+	for _, b := range a.doc.sourcePreviewEd.Doc.Blocks {
+		if b.Kind == "heading" && b.Text() == "FromSourcePane" {
+			foundHeading = true
+			break
+		}
+	}
+	if !foundHeading {
+		t.Fatalf("source edit after rich edit did not sync to rendered pane: %+v", a.doc.sourcePreviewEd.Doc.Blocks)
+	}
+
+	// 3. Autosave writes combined edits to disk and returning to rich mode supports single-step Undo.
+	tt.Advance(autosaveDelay + 50*time.Millisecond)
+	tt.Frame()
+	if a.doc.dirty() {
+		t.Fatal("document remained dirty after autosave")
+	}
+	saved, err := vault.Read(root(a), "BiEdit.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(saved, "Editable paragraph. RichAdded") || !strings.Contains(saved, "## FromSourcePane") {
+		t.Fatalf("autosaved disk content missing edits:\n%q", saved)
+	}
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+	if a.doc.source || a.doc.dirty() {
+		t.Fatalf("returning to rich mode failed or became dirty: source=%v dirty=%v", a.doc.source, a.doc.dirty())
+	}
+	a.doc.ed.Undo()
+	tt.Frame()
+	if !a.doc.dirty() || strings.Contains(a.doc.ed.Doc.PlainText(), "RichAdded") {
+		t.Fatalf("single Undo in rich mode did not revert split-mode edits: %q", a.doc.ed.Doc.PlainText())
+	}
+}
+
+func TestSourceModeSplitBidirectionalLocateAndClickFlash(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("# Top Heading\n\n")
+	for i := 1; i <= 28; i++ {
+		fmt.Fprintf(&sb, "- Item %02d in list\n", i)
+	}
+	sb.WriteString("\n**Hermes 侧要求**: 无需安装召回插件，\n兼容接口即可。\n\n---\n\n## 1. 预算感知设计\n\n尾部说明段落。\n")
+	raw := sb.String()
+
+	a, tt := newTestApp(t)
+	tt.SetSize(1320, 800)
+	if err := vault.Write(root(a), "BiLocate.md", raw); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshTree()
+	a.open("BiLocate.md")
+	tt.Frame()
+
+	// Enter source mode, open split preview, and swap so source is left & rendered is right.
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyM)
+	tt.Frame()
+	if err := tt.Click("分栏预览"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("对调左右"); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		tt.Frame()
+	}
+
+	ed := a.doc.sourcePreviewEd
+	var hermesBlk, budgetBlk *model.Block
+	for _, b := range ed.Doc.Blocks {
+		if b.Kind == "paragraph" && strings.Contains(b.Text(), "Hermes 侧要求") {
+			hermesBlk = b
+		}
+		if b.Kind == "heading" && strings.Contains(b.Text(), "预算感知设计") {
+			budgetBlk = b
+		}
+	}
+	if hermesBlk == nil || budgetBlk == nil {
+		t.Fatalf("missing target blocks: hermes=%v budget=%v", hermesBlk, budgetBlk)
+	}
+
+	// 1. Move caret in Source via keyboard (not click) down to Hermes line -> scrolls rendered pane WITHOUT flashing.
+	hermesByte := strings.Index(raw, "**Hermes 侧要求**")
+	hermesRune := len([]rune(raw[:hermesByte]))
+	hermesLine := 1 + strings.Count(raw[:hermesByte], "\n")
+	a.doc.sourceActiveSide = sourceSideCode
+	a.doc.previewCaret = hermesRune
+	a.doc.previewCaretPending = true
+	a.doc.previewScrollCenterPending = true
+	for range 4 {
+		tt.Frame()
+	}
+	if ed.Scroll.Y <= 0 {
+		t.Fatalf("moving source caret to off-screen line %d did not scroll rendered pane: scrollY=%v", hermesLine, ed.Scroll.Y)
+	}
+	if got := ed.FlashingBlock(); got != "" {
+		t.Fatalf("non-click caret move unexpectedly flashed block %q", got)
+	}
+
+	// 2. Click on the Hermes line in Source -> flashes hermesBlk in Rendered pane without jerking scroll, then fades out.
+	scrollBeforeClick := ed.Scroll.Y
+	srcRect, ok := tt.Find("Markdown 源码编辑器")
+	if !ok {
+		t.Fatal("missing source editor")
+	}
+	clickSrcY := srcRect.Y + 14 + a.doc.sourceLines.Top(hermesLine-1) - a.doc.previewScroll.Y + 6
+	tt.ClickAt(srcRect.X+50, clickSrcY)
+	for range 3 {
+		tt.Frame()
+	}
+	if got := ed.FlashingBlock(); got != hermesBlk.ID {
+		t.Fatalf("clicking source line %d flashed %q, want %q", hermesLine, got, hermesBlk.ID)
+	}
+	if abs32Doc(ed.Scroll.Y-scrollBeforeClick) > 2 {
+		t.Fatalf("clicking already-visible block jerked rendered scroll: %v -> %v", scrollBeforeClick, ed.Scroll.Y)
+	}
+	tt.Advance(editor.FlashHold + editor.FlashFade + 50*time.Millisecond)
+	tt.Frame()
+	if got := ed.FlashingBlock(); got != "" {
+		t.Fatalf("rendered block flash did not fade out: %q", got)
+	}
+
+	// 3. Scroll source back to top (line 1), then click budgetBlk in Rendered pane -> scrolls Source down to budget line AND flashes its exact line!
+	a.doc.previewScroll.Y = 0
+	tt.Frame()
+	budgetByte := strings.Index(raw, "## 1. 预算感知设计")
+	wantBudgetLine := 1 + strings.Count(raw[:budgetByte], "\n")
+
+	prevRect, ok := tt.Find("文档")
+	if !ok {
+		t.Fatal("missing rendered editor")
+	}
+	budgetLeaf, ok := ed.Engine.LeafByID(budgetBlk.ID)
+	if !ok {
+		t.Fatal("missing budget heading leaf")
+	}
+	caretRect, _, ok := ed.BoundsForRange(ui.TextInputRange{Start: budgetLeaf.Start, End: budgetLeaf.Start})
+	if !ok {
+		t.Fatal("BoundsForRange failed for budget heading")
+	}
+	tt.ClickAt(prevRect.X+caretRect.X+24, prevRect.Y+caretRect.Y-ed.Scroll.Y+8)
+	for range 4 {
+		tt.Frame()
+	}
+	gotSrcLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret)
+	if gotSrcLine != wantBudgetLine {
+		t.Fatalf("clicking rendered heading landed source caret on line %d, want %d", gotSrcLine, wantBudgetLine)
+	}
+	if a.doc.previewScroll.Y <= 0 {
+		t.Fatalf("clicking rendered heading did not scroll off-screen source pane: scrollY=%v", a.doc.previewScroll.Y)
+	}
+	if !a.doc.sourceFlash.active || a.doc.sourceFlash.startLine != wantBudgetLine-1 || a.doc.sourceFlash.endLine != wantBudgetLine-1 {
+		t.Fatalf("clicking rendered heading did not flash source line %d: %+v", wantBudgetLine, a.doc.sourceFlash)
+	}
+
+	// Fade out source flash, then verify arrow-key movement in Rendered moves source caret WITHOUT flashing.
+	tt.Advance(sourceFlashHold + sourceFlashFade + 50*time.Millisecond)
+	tt.Frame()
+	if a.doc.sourceFlash.active {
+		t.Fatal("source flash did not fade out after duration")
+	}
+	tt.Key(0, ui.KeyDown)
+	for range 3 {
+		tt.Frame()
+	}
+	if a.doc.sourceFlash.active {
+		t.Fatal("keyboard arrow in rendered pane unexpectedly triggered source flash")
+	}
+	afterArrowLine, _ := lineColAtRune(a.doc.preview, a.doc.sourceCaret)
+	if afterArrowLine <= wantBudgetLine {
+		t.Fatalf("arrow Down in rendered pane did not advance source caret past line %d: got %d", wantBudgetLine, afterArrowLine)
 	}
 }

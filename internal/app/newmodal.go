@@ -338,12 +338,8 @@ func (a *App) newModalView(c *ui.Context) {
 	const radius float32 = 22
 
 	ui.DialogBase(c.Key("new-modal"), &m.open, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.Transparent).
-			Material(uiglass.Blur{Radius: 4}).
-			Draw(func(pt *ui.Painter, r ui.Rect) {
-				pt.Fill(r, pal.backdrop, 0)
-			}).
-			AlignItems(ui.Center).Justify(ui.Start).
+		styleModalBackdrop(backdrop, c.Theme(), a.look)
+		backdrop.AlignItems(ui.Center).Justify(ui.Start).
 			Padding(topPad, 24, 24, 24)
 		panel.Width(width).Background(ui.Transparent).Radius(radius).
 			Material(uiglass.Blur{Radius: 28}).
@@ -384,7 +380,7 @@ func (a *App) newModalView(c *ui.Context) {
 					// 1. Top input bar (50px height, 16px search icon, right space chip, 18px inset hairline).
 					ui.Row(c.Key("new-modal-head")).Height(50).Padding(0, 12, 0, 18).Gap(12).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconSearch).FontSize(16).TextColor(pal.muted)
-						in := ui.TextInput(c.Key("new-modal-input"), &m.query).
+						in := a.textInput(c.Key("new-modal-input"), &m.query).
 							Placeholder(i18n.T("输入名称，或选择要新建的类型…")).
 							AutoFocus().Label(i18n.T("新建")).FontSize(15).FontWeight(500).
 							TextColor(pal.text).Background(ui.Transparent).BorderWidth(0).

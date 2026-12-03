@@ -15,6 +15,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/update"
 	"github.com/Ciao1019/ArcMD/internal/vault"
+	"github.com/Ciao1019/ArcMD/internal/wiki"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -252,8 +253,19 @@ func (a *App) actions() []action {
 	}
 	dir := a.currentDir()
 	cmd(i18n.T("打开文件…"), "", a.chooseExternalFiles)
-	if ext := a.state.Get(space.ExternalID); ext != nil && len(ext.ExternalFiles) > 0 {
-		cmd(i18n.T("清理外部空间中不存在的文件"), "", func() { a.cleanMissingExternal(ext) })
+	if ext := a.state.Get(space.ExternalID); ext != nil {
+		if len(ext.ExternalFiles) > 0 {
+			cmd(i18n.T("清理外部空间中不存在的文件"), "", func() { a.cleanMissingExternal(ext) })
+		}
+		if a.regularSpaceCount() > 0 {
+			if len(ext.ExternalFiles) > 0 {
+				// Clearing a non-empty collection also drops its history and
+				// references, so the command bar asks for a second Enter.
+				danger(i18n.T("清空并隐藏外部空间"), "", a.clearAndHideExternal)
+			} else {
+				cmd(i18n.T("清空并隐藏外部空间"), "", a.clearAndHideExternal)
+			}
+		}
 	}
 	cmd(i18n.T("打开 PDF 文件…"), "", a.choosePDFFile)
 	cmd(i18n.T("在所有文档中查找和替换…"), a.keyLabel("replace-all"), a.openReplaceAll)
@@ -261,6 +273,7 @@ func (a *App) actions() []action {
 		cmd(i18n.T("新建文档"), a.keyLabel("new-doc"), func() { a.newDoc(dir) })
 		cmd(i18n.T("新建白板"), a.keyLabel("new-board"), func() { a.newWhiteboard(dir) })
 		cmd(i18n.T("新建数据库"), a.keyLabel("new-database"), func() { a.newDatabase(dir) })
+		cmd(i18n.T("导入文件夹…"), "", a.pickAndImportFolder)
 		cmd(i18n.T("从 CSV 导入数据库…"), "", func() { a.pickAndImportCSV(nil) })
 		cmd(i18n.T("从 Notion 导出导入 (ZIP)…"), "", a.pickAndImportNotionZIP)
 		cmd(i18n.T("从 Notion 导出导入 (文件夹)…"), "", a.pickAndImportNotionFolder)
@@ -275,18 +288,23 @@ func (a *App) actions() []action {
 		cmd(i18n.T("打开模板文件夹"), "", a.openTemplatesFolder)
 	}
 	cmd(i18n.T("新建空间…"), "", a.newSpaceForm)
+	cmd(i18n.T("打开文件夹作为空间…"), "", a.openFolderAsSpace)
 	if active != nil {
 		cmd(i18n.T("编辑主题颜色…"), "", func() { a.editSpace(active) })
 		cmd(i18n.T("更改空间图标…"), "", func() { a.editSpaceProperty(active, "icon") })
 		if !active.IsExternal() {
 			cmd(i18n.T("重命名空间…"), "", func() { a.editSpaceProperty(active, "name") })
 			cmd(i18n.T("选择附件目录…"), "", func() { a.chooseAttachmentsFolder(active) })
+			cmd(i18n.T("使用文档同名的 .assets 附件目录"), "", func() { a.setPerDocAssets(active, true) })
 			cmd(i18n.T("恢复默认附件目录"), "", func() { a.setAttachmentsFolder(active, "") })
 		}
 	}
 	cmd(i18n.T("切换侧边栏"), a.keyLabel("sidebar"), a.toggleSidebar)
 	cmd(i18n.T("资料库"), a.keyLabel("library"), a.toggleLibrary)
 	cmd(i18n.T("所有空间"), a.keyLabel("overview"), a.toggleOverview)
+	if active != nil && !active.IsExternal() {
+		cmd(i18n.T("空间书桌"), a.keyLabel("space-home"), a.openSpaceHome)
+	}
 	focus := i18n.T("进入专注模式")
 	if a.focus {
 		focus = i18n.T("退出专注模式")
@@ -298,6 +316,26 @@ func (a *App) actions() []action {
 			outline = i18n.T("收起缩略图与目录")
 		}
 		cmd(outline, a.keyLabel("outline"), a.toggleOutline)
+	}
+	outlineLayoutCmds := func() {
+		sideCmd := i18n.T("目录：移到右侧")
+		if a.prefs.OutlineOnRight() {
+			sideCmd = i18n.T("目录：移到左侧")
+		}
+		cmd(sideCmd, "", func() {
+			if a.prefs.OutlineOnRight() {
+				a.prefs.OutlinePosition = ""
+			} else {
+				a.prefs.OutlinePosition = "right"
+			}
+			a.savePrefs()
+		})
+		if a.prefs.OutlineWidth != 0 {
+			cmd(i18n.T("目录：恢复默认宽度"), "", func() {
+				a.prefs.OutlineWidth = 0
+				a.savePrefs()
+			})
+		}
 	}
 	if a.doc != nil && a.doc.isBook() && a.doc.loadErr == nil {
 		outline := i18n.T("展开目录")
@@ -312,6 +350,9 @@ func (a *App) actions() []action {
 			outline = i18n.T("收起目录")
 		}
 		cmd(outline, a.keyLabel("outline"), a.toggleOutline)
+		if len(a.doc.mdz.pages) <= 1 || !a.doc.mdz.sidebarOpen || a.focus {
+			outlineLayoutCmds()
+		}
 	}
 	if a.doc != nil && !a.doc.isWhiteboard() && !a.doc.isPDF() && !a.doc.isBook() && !a.doc.isMDZ() && !a.doc.isDatabase() && a.doc.loadErr == nil && !a.doc.source {
 		outline := i18n.T("展开目录")
@@ -319,6 +360,7 @@ func (a *App) actions() []action {
 			outline = i18n.T("收起目录")
 		}
 		cmd(outline, a.keyLabel("outline"), a.toggleOutline)
+		outlineLayoutCmds()
 		mm := i18n.T("展开思维导图")
 		if a.doc.mindMap != nil {
 			mm = i18n.T("收起思维导图")
@@ -365,11 +407,21 @@ func (a *App) actions() []action {
 		dim = i18n.T("专注模式下淡化其他段落")
 	}
 	cmd(dim, "", a.toggleDim)
+	minimap := i18n.T("显示文档小地图")
+	if a.prefs.Minimap {
+		minimap = i18n.T("隐藏文档小地图")
+	}
+	cmd(minimap, a.keyLabel("minimap"), a.toggleMinimap)
 	space := i18n.T("开启中英文自动加空格")
 	if a.prefs.AutoSpace {
 		space = i18n.T("关闭中英文自动加空格")
 	}
 	cmd(space, "", func() { a.prefs.AutoSpace = !a.prefs.AutoSpace; a.savePrefs() })
+	copyPlain := i18n.T("开启默认复制去除 Markdown 格式")
+	if a.prefs.CopyPlainText {
+		copyPlain = i18n.T("关闭默认复制去除 Markdown 格式")
+	}
+	cmd(copyPlain, "", func() { a.prefs.CopyPlainText = !a.prefs.CopyPlainText; a.savePrefs() })
 	autosave := i18n.T("关闭自动保存")
 	if a.prefs.NoAutosave {
 		autosave = i18n.T("开启自动保存")
@@ -530,11 +582,21 @@ func (a *App) actions() []action {
 					cmd(i18n.T("MDZip：下一页"), "", func() { mdzDoc.mdz.stepPage(1) })
 				}
 			}
+			if mdzDoc.mdz.hasActivePage() {
+				if ed := mdzDoc.mdz.activeEditor(); ed != nil {
+					cmd(i18n.T("复制为纯文本"), a.keyLabel("copy-plain"), func() { ed.CopyPlainText(); ed.RequestFocus = true })
+				}
+			}
 			if mdzDoc.mdz.archive != nil && len(mdzDoc.mdz.pages) > 0 {
 				cmd(i18n.T("MDZip：解包另存为文档"), "", func() { a.unpackMDZAsDocument(mdzDoc) })
 			}
 		} else if a.doc.isWhiteboard() {
-			cmd(i18n.T("导出 SVG 文件"), "", func() { a.exportWhiteboardSVG(a.doc) })
+			wbDoc := a.doc
+			if wbDoc.loadErr == nil {
+				cmd(i18n.T("导出 PNG 图片"), "", func() { a.exportWhiteboardPNG(wbDoc) })
+				cmd(i18n.T("复制为 PNG 图片"), "", func() { a.copyWhiteboardPNG(wbDoc) })
+			}
+			cmd(i18n.T("导出 SVG 文件"), "", func() { a.exportWhiteboardSVG(wbDoc) })
 			cmd(i18n.T("适应画布"), "", func() { a.doc.board.FitToContent(ui.Rect{}) })
 			if !a.doc.boardReadOnly {
 				cmd(i18n.T("撤销"), "⌘Z", func() { a.doc.board.Undo() })
@@ -620,13 +682,18 @@ func (a *App) actions() []action {
 			a.editorActions(cmd)
 		}
 		if !a.doc.isWhiteboard() && !a.doc.isPDF() && !a.doc.isBook() && !a.doc.isMDZ() && !a.doc.isDatabase() {
+			if a.doc.loadErr == nil {
+				cmd(i18n.T("导出 Word (.docx)"), "", a.exportDOCX)
+				cmd(i18n.T("导出长图片…"), "", a.openLongImageExport)
+				cmd(i18n.T("复制为长图片"), "", a.copyLongImage)
+			}
 			cmd(i18n.T("导出 Markdown 文件"), "", a.exportMarkdown)
 			cmd(i18n.T("将当前文档存为模板"), "", a.saveAsTemplate)
 			cmd(i18n.T("导出 HTML 网页"), "", a.exportHTML)
 			cmd(i18n.T("导出 MDZip (.mdz)"), "", a.exportMDZ)
 		}
 		cmd(i18n.T("在新窗口中打开当前文档"), "", func() { a.openInWindow(sp, rel) })
-		cmd(i18n.T("在访达中显示文档"), "", func() { a.revealIn(sp, rel) })
+		cmd(i18n.RevealDocumentInFileManager(), "", func() { a.revealIn(sp, rel) })
 	}
 	for _, p := range a.installed {
 		if !p.Enabled {
@@ -789,7 +856,6 @@ func (a *App) paletteView(c *ui.Context) {
 	if !p.open {
 		return
 	}
-	t := c.Theme()
 	winW, winH := c.Size()
 	width := min(float32(560), winW-80)
 	var bounds ui.Rect
@@ -797,7 +863,7 @@ func (a *App) paletteView(c *ui.Context) {
 		bounds = p.pane.bounds
 		width = min(width, max(float32(280), bounds.W-64))
 	}
-	panel := ui.Modal(c.Key("palette"), &p.open, func() {
+	panel := a.spaceModal(c, "palette", &p.open, func(t *ui.Theme) {
 		res := a.results()
 		if p.query != p.lastQuery {
 			p.lastQuery, p.index, p.confirm, p.reveal = p.query, 0, "", true
@@ -822,7 +888,7 @@ func (a *App) paletteView(c *ui.Context) {
 			placeholder = i18n.T("搜索书签")
 		}
 		ui.Column(c).Width(width).Gap(6).Children(func() {
-			input := ui.TextInput(c.Key("query"), &p.query).Placeholder(placeholder).
+			input := a.textInput(c.Key("query"), &p.query).Placeholder(placeholder).
 				AutoFocus().Label(i18n.T("命令栏")).FontSize(16).Padding(10, 12)
 			if input.Submitted() && len(res) > 0 {
 				run(res[p.index])
@@ -926,6 +992,7 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	cmd(i18n.T("阅读设置…"), "", func() { a.openSettings(tabAppearance) })
 	cmd(i18n.T("跳转脚注 / 返回正文"), "", func() { ed.FollowFootnote() })
 	cmd(i18n.T("查找"), a.keyLabel("find"), func() { ed.OpenFind(false) })
+	cmd(i18n.T("复制为纯文本"), a.keyLabel("copy-plain"), after(ed.CopyPlainText))
 	if ed.ReadOnly {
 		return
 	}
@@ -1011,6 +1078,11 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 	for _, tone := range model.CalloutColors {
 		cmd(i18n.T("高亮块颜色：")+editor.CalloutName(tone), "", after(func() { ed.Engine.SetColor("", tone) }))
 	}
+	for _, name := range model.TextHighlights {
+		bg := name
+		cmd(i18n.T("块背景色：")+editor.ColorName(bg, true), "", after(func() { ed.SetBlockBackground(bg) }))
+	}
+	cmd(i18n.T("清除块背景色"), "", after(func() { ed.SetBlockBackground("") }))
 	for _, name := range model.Annotations {
 		cmd(i18n.T("手绘标注：")+i18n.T(editor.AnnotationNames[name]), "", after(func() { ed.Annotate(name, "") }))
 	}
@@ -1062,6 +1134,8 @@ func (a *App) editorActions(cmd func(string, string, func())) {
 		cmd(i18n.T("代码块：切换自动换行"), "", after(func() { ed.ToggleCodeWrap(b.ID) }))
 	}
 	if b := ed.Engine.LeafAt(ed.Caret).Block; b.Kind == "image" && !vault.IsWhiteboard(b.URL) && !editor.IsPDFURL(b.URL) && !editor.IsBookURL(b.URL) {
-		cmd(i18n.T("裁剪图片…"), "", func() { ed.OpenCropper(b.ID) })
+		if _, _, isSection := wiki.ParseSectionRef(b.URL); !isSection {
+			cmd(i18n.T("裁剪图片…"), "", func() { ed.OpenCropper(b.ID) })
+		}
 	}
 }

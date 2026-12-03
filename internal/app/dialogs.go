@@ -1,12 +1,14 @@
 package app
 
 import (
-	"github.com/Ciao1019/ArcMD/internal/i18n"
-	"github.com/Ciao1019/ArcMD/internal/vault"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/egoist/mygo"
 )
 
@@ -23,7 +25,9 @@ type spaceForm struct {
 	root   string // "" for the default folder of a new space
 	// theme is the look being edited, which the window previews for an
 	// existing space until the dialog closes.
-	theme space.Theme
+	theme             space.Theme
+	initialColors     []string
+	initialAppearance string
 	// page is the page of preset colors shown; knob is the key color being
 	// dragged on the wheel, -1 for none.
 	page int
@@ -34,13 +38,34 @@ type spaceForm struct {
 	picker              iconPickerState
 }
 
+// syncTimeGradient clears TimeGradient once the form's colors or appearance
+// depart from what the space opened with, so explicit user or test edits
+// override the default time-of-day gradient.
+func (f *spaceForm) syncTimeGradient() {
+	if !f.theme.TimeGradient {
+		return
+	}
+	if !slices.Equal(f.theme.Colors, f.initialColors) || f.theme.Appearance != f.initialAppearance {
+		f.theme.TimeGradient = false
+	}
+}
+
 // newSpaceForm starts a new space in the sidebar, as Arc does: the sidebar
 // shows the draft with its name field, the theme card opens beside it and
 // the window takes the draft's look until it is made or given up.
 func (a *App) newSpaceForm() {
 	a.finishSpaceEdit()
 	n := len(a.state.Spaces)
-	a.spaceForm = spaceForm{open: true, icon: space.Icons[n%len(space.Icons)], theme: space.NewTheme(n), knob: -1, cardOpen: true}
+	th := space.NewTheme(n)
+	a.spaceForm = spaceForm{
+		open:              true,
+		icon:              space.Icons[n%len(space.Icons)],
+		theme:             th,
+		initialColors:     slices.Clone(th.Colors),
+		initialAppearance: th.Appearance,
+		knob:              -1,
+		cardOpen:          true,
+	}
 	a.spaceForm.page = max(0, space.PageOf(a.spaceForm.theme.Colors))
 	a.revealSidebar()
 }
@@ -64,7 +89,20 @@ func (a *App) editSpaceProperty(s *space.Space, property string) {
 		}
 	}
 	th := space.ThemeOf(s)
-	a.spaceForm = spaceForm{open: true, id: s.ID, edit: property, name: s.Name, icon: s.Icon, symbol: s.Symbol, root: s.Root, theme: th, knob: -1, cardOpen: property == "theme"}
+	a.spaceForm = spaceForm{
+		open:              true,
+		id:                s.ID,
+		edit:              property,
+		name:              s.Name,
+		icon:              s.Icon,
+		symbol:            s.Symbol,
+		root:              s.Root,
+		theme:             th,
+		initialColors:     slices.Clone(th.Colors),
+		initialAppearance: th.Appearance,
+		knob:              -1,
+		cardOpen:          property == "theme",
+	}
 	a.spaceForm.page = max(0, space.PageOf(th.Colors))
 	if property == "icon" {
 		a.spaceForm.openIconPicker()
@@ -101,6 +139,13 @@ func (a *App) submitSpace() {
 	if name == "" {
 		return
 	}
+	if f.id != "" && a.state.Get(f.id) == nil {
+		// The space this form was editing is gone (for example the external
+		// space was cleared and hidden). Never register its metadata folder as
+		// a new ordinary space.
+		a.cancelSpaceForm()
+		return
+	}
 	icon := strings.TrimSpace(f.icon)
 	if s := a.state.Get(f.id); s != nil {
 		switch f.edit {
@@ -109,6 +154,7 @@ func (a *App) submitSpace() {
 		case "icon":
 			s.SetIcon(icon, f.symbol)
 		case "theme":
+			f.syncTimeGradient()
 			s.SetTheme(f.theme)
 		}
 		f.open = false
@@ -128,7 +174,7 @@ func (a *App) submitSpace() {
 	s.SetTheme(f.theme)
 	// An empty folder starts with a page showing how to write.
 	if docs, err := vault.List(root); err == nil && len(docs) == 0 {
-		if name := starterFile(); writeStarter(root, name) == nil {
+		if name := starterFile(); a.writeStarter(root, name) == nil {
 			s.LastOpen = name
 		}
 	}
@@ -137,9 +183,22 @@ func (a *App) submitSpace() {
 	a.switchSpace(s.ID)
 }
 
+// regularSpaceCount counts the spaces that own a folder. The built-in external
+// collection does not count when deciding whether the last ordinary space may
+// be removed or hidden: ArcMD must always keep at least one real Space.
+func (a *App) regularSpaceCount() int {
+	n := 0
+	for _, s := range a.state.Spaces {
+		if s != nil && !s.IsExternal() {
+			n++
+		}
+	}
+	return n
+}
+
 // removeSpace takes a space out of ArcMD; its folder stays on disk.
 func (a *App) removeSpace(id string) {
-	if id == space.ExternalID || len(a.state.Spaces) < 2 {
+	if id == space.ExternalID || a.regularSpaceCount() < 2 {
 		return
 	}
 	var spaceDocs []*document
@@ -179,16 +238,57 @@ func (a *App) removeSpace(id string) {
 	}
 }
 
+// setDraftFolder assigns the chosen directory to the new-space draft and fills
+// an empty space name with the folder's base name.
+func (a *App) setDraftFolder(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	clean := filepath.Clean(dir)
+	a.spaceForm.root = clean
+	if strings.TrimSpace(a.spaceForm.name) == "" {
+		base := filepath.Base(clean)
+		if base != "" && base != "." && base != ".." && base != "/" && base != string(filepath.Separator) && base != filepath.VolumeName(clean) {
+			a.spaceForm.name = base
+		}
+	}
+}
+
 // chooseFolder asks for the new space's folder, off the main thread as
 // the dialog blocks.
 func (a *App) chooseFolder() {
+	if a.win == nil {
+		return
+	}
 	win := a.win
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: i18n.T("选择空间文件夹"), Directory: true})
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		win.Update(func() { a.spaceForm.root = paths[0] })
+		chosen := paths[0]
+		win.Update(func() { a.setDraftFolder(chosen) })
+	}()
+}
+
+// openFolderAsSpace asks for an existing local folder and opens the new-space
+// draft prefilled with its path and name.
+func (a *App) openFolderAsSpace() {
+	if a.win == nil {
+		return
+	}
+	win := a.win
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: i18n.T("打开文件夹作为空间…"), Directory: true})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		chosen := paths[0]
+		win.Update(func() {
+			a.newSpaceForm()
+			a.setDraftFolder(chosen)
+		})
 	}()
 }
 

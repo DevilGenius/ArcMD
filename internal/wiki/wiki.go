@@ -6,6 +6,7 @@
 package wiki
 
 import (
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -132,6 +133,10 @@ func LinksTo(text, name string) bool {
 // to, keeping their aliases and headings, and reports whether any changed.
 func Rename(text, from, to string) (string, bool) {
 	links := Links(text)
+	for _, embed := range Embeds(text) {
+		links = append(links, Link{Start: embed.Start + 1, End: embed.End, Target: embed.Target})
+	}
+	sort.Slice(links, func(first, second int) bool { return links[first].Start < links[second].Start })
 	var b strings.Builder
 	last, changed := 0, false
 	for _, l := range links {
@@ -230,17 +235,18 @@ func TagNames(text string) []string {
 
 // Open reports the start of an unfinished link before the end of text, as
 // "see [[Pro", and what has been typed of its name: the editor offers the
-// documents to complete it with.
-func Open(text string) (start int, typed string, ok bool) {
+// documents to complete it with. An embed's "![[" opens it too, with embed.
+func Open(text string) (start int, typed string, embed bool, ok bool) {
 	at := strings.LastIndex(text, "[[")
-	if at < 0 || (at > 0 && text[at-1] == '!') {
-		return 0, "", false
+	if at < 0 {
+		return 0, "", false, false
 	}
+	embed = at > 0 && text[at-1] == '!'
 	typed = text[at+2:]
 	if strings.ContainsAny(typed, "[]\n") || utf8.RuneCountInString(typed) > 60 {
-		return 0, "", false
+		return 0, "", false, false
 	}
-	return at, typed, true
+	return at, typed, embed, true
 }
 
 // RenameTag renames the tag from, ignoring case, to to in text, and the
@@ -280,4 +286,29 @@ func ValidTag(name string) bool {
 	name = strings.TrimPrefix(name, "#")
 	tags := Tags("#" + name)
 	return len(tags) == 1 && tags[0].Name == name
+}
+
+// TagSlot maps a tag name deterministically into [0, count), grouping
+// hierarchical subtags (#work/2026) with their root (#work) and folding case.
+func TagSlot(name string, count int) int {
+	if count <= 1 {
+		return 0
+	}
+	s := strings.TrimSpace(strings.TrimPrefix(name, "#"))
+	if root, _, ok := strings.Cut(s, "/"); ok && root != "" {
+		s = root
+	}
+	s = strings.ToLower(s)
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	// MurmurHash3 64-bit finalizer so short CJK/ASCII tags spread evenly.
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	h *= 0xc4ceb9fe1a85ec53
+	h ^= h >> 33
+	return int(h % uint64(count))
 }

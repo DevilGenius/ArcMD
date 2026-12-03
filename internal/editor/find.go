@@ -102,6 +102,7 @@ func (e *Editor) OpenFind(replace bool) {
 			e.find.query = text
 		}
 	}
+	e.selTurnOpen, e.selAlignOpen = false, false
 	e.find.open, e.find.replace, e.find.focus = true, replace || e.find.replace && e.find.open, true
 	e.find.key = ""
 }
@@ -309,14 +310,14 @@ func (e *Editor) findBox(c *ui.Context) {
 		return b
 	}
 	field := func(key, placeholder string, value *string, focus bool) ui.Element {
-		in := ui.TextInput(c.Key(key), value).Placeholder(placeholder).Label(placeholder).FontSize(14).Padding(5, 8).Grow(1).MinWidth(0)
+		in := e.textInput(c.Key(key), value).Placeholder(placeholder).Label(placeholder).FontSize(14).Padding(5, 8).Grow(1).MinWidth(0)
 		if focus {
 			in.Focus()
 		}
 		return in
 	}
 	// Not e.popover: its fields must take the keyboard.
-	box := ui.Column(c.Key("find-box")).Absolute().Right(16).Top(12).Width(404).Padding(8).Gap(8).
+	box := ui.Column(c.Key("find-box")).Absolute().Right(e.findBoxRight()).Top(12).Width(404).Padding(8).Gap(8).
 		Background(pg.Popover).Border(1, t.Border).Radius(8).Shadow(0, 4, 16, 0, t.Text.Alpha(.12)).
 		Transition(ui.ElementTransition{
 			Duration: 120 * time.Millisecond,

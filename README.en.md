@@ -6,7 +6,7 @@
 
 [简体中文](README.md) · English
 
-<a href="mygo.json"><img src="https://img.shields.io/badge/version-0.5.2-F21158" alt="Version 0.5.2"></a>
+<a href="mygo.json"><img src="https://img.shields.io/badge/version-0.6.0-F21158" alt="Version 0.6.0"></a>
 <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-F25F11" alt="macOS, Windows and Linux">
 <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/built%20with-Go%20%2B%20MyGo-00ADD8?logo=go&amp;logoColor=white" alt="Built natively with Go and MyGo"></a>
 <a href=".github/workflows/build.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088ff?logo=githubactions&amp;logoColor=white" alt="CI workflow configuration"></a>
@@ -27,7 +27,7 @@
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-windows-en.svg" height="56" alt="Download ArcMD for Windows — x64 installer and ZIP"></a>
 <a href="https://github.com/Ciao1019/ArcMD/releases"><img src="docs/images/download-linux-en.svg" height="56" alt="Download ArcMD for Linux — x64 and ARM64, DEB and TAR.GZ"></a>
 
-<sub>The current version is 0.5.2. The buttons open the releases page, or you can <a href="#build-from-source">build from source</a>.</sub>
+<sub>The current version is 0.6.0. The buttons open the releases page, or you can <a href="#build-from-source">build from source</a>.</sub>
 
 <br><br>
 
@@ -113,11 +113,13 @@ ArcMD edits and autosaves standard **`.md` Markdown** files (`.md`, `.markdown`,
 | **Expressive Blocks** | H1–H6 headings, nested lists & tasks, quotes, five-tone icon callouts, stateful incremental syntax highlighting across 17 languages (with per-block soft-wrap toggle), native Mermaid flowcharts & zoomable sequence diagrams, Excalidraw-compatible hand-drawn whiteboards (`.excalidraw.svg` / `.excalidraw` & `/` inline boards), `\boldsymbol` & `\tag` math formulas, native 3D `<kbd>` keycaps & inline/block HTML, `<details>` toggles, footnotes, superscript/subscript, `:sm` emoji search, `@` dates & page mentions, optional CJK–Latin auto-spacing. |
 | **Tables, Columns & Media** | CSV/TSV paste-to-table, row/column drag reorder, cell merge/split, 16 cell fills, natural column sort; adjustable two-column layouts; per-Space attachments folder with automatic relinking, non-destructive image crop (keeping originals) & inline GIF playback; multi-block marquee selection & outline section drag. |
 | **Splits, Command Bar & Templates** | Up to four side-by-side split panes or dedicated native windows; sidebar multi-select & batch move/folder creation; zero-blocking <kbd>⌘K</kbd> command bar (Pinyin/initials & multi-keyword full-text search with persistent disk cache, undoable <kbd>⇧⌘R</kbd> cross-document replace); Space templates (`{{date}}`, `{{time}}`, `{{weekday}}`, `{{title}}`) & <kbd>⌥⌘T</kbd> Daily Notes. |
-| **Mind Map, Links & Safety** | <kbd>⌃⌘M</kbd> navigable document mind map; `[[Wiki links]]` autocomplete across spaces, backlinks footer & rename sync, workspace `#tags`; <kbd>⇧⌘F</kbd> Focus Mode, paragraph afterglow dimming, typewriter scroll, word goals & per-pane reading lock; <kbd>⇧⌘M</kbd> synced Markdown preview, pure-Go vector PDF (Type 3 outlines, bookmarks & clickable links) & standalone HTML export; `.arcmd/history` named milestones, Git diff view & IDEA-style 3-Way Merge conflict resolution. |
+| **Mind Map, Links & Safety** | <kbd>⌃⌘M</kbd> navigable document mind map; optional right-edge document minimap (CodeGlance-style page overview and viewport, off by default); `[[Wiki links]]` autocomplete across spaces, backlinks footer & rename sync, workspace `#tags`; <kbd>⇧⌘F</kbd> Focus Mode, paragraph afterglow dimming, typewriter scroll, word goals & per-pane reading lock; <kbd>⇧⌘M</kbd> synced Markdown preview, pure-Go vector PDF (Type 3 outlines, bookmarks & clickable links) & standalone HTML export; `.arcmd/history` named milestones, Git diff view & IDEA-style 3-Way Merge conflict resolution. |
 | **Amphibious Databases** | Native `.db.md` local-first database engine (each record is a plain `.md` file with lossless YAML frontmatter sync and an embedded GFM snapshot); **9 native views** (Table, Board, Calendar with Day/Week/Month/Year/Agenda, Timeline/Gantt, List, Gallery, Chart, Feed, and Form), 18 property types (including bidirectional Relation, Rollup, and Formula 2.0), conditional coloring, CSV / Notion import, inline Linked View blocks, and 120 Hz spring drag-and-drop motion. |
 | **Space Q&A & Cloud Sync** | Press <kbd>⌘J</kbd> for a zero-index Space research panel streaming cited answers with inline monogram chips, gliding source previews, OpenAI / DeepSeek / OpenRouter / local Ollama presets, streaming Chat Completions & Responses protocol selection, and `arcmd ask -protocol` / `ARCMD_AI_PROTOCOL`; built-in `arcmd mcp` and CLI control for local coding agents; pure-Go `wazero` WASM plugin sandbox with on-demand marketplace plugins including **Cloud Sync** (S3 / R2 / OSS / COS / MinIO & WebDAV 3-way incremental sync) and **Image Host**. |
 
 **Small core, extensible by design**: ArcMD builds in a read-only Space Q&A agent, local CLI/MCP agent control, and a pure-Go `wazero` WASM plugin sandbox (with permission prompts, isolated secrets, verified marketplace downloads, and local `.zip` install), while official plugins live in [`Ciao1019/arcmd-plugins`](https://github.com/Ciao1019/arcmd-plugins) for on-demand installation so the core editor stays fast and lean. See the [plugin specification](docs/plugins.md).
+
+**Section transclusion**: Write `![[Design Notes#Architecture]]` or `![[notes/Design Notes.md#Architecture]]` on its own paragraph to embed that heading and its sub-sections read-only in place up to the next heading of the same or higher level. Typing `![[` autocompletes existing notes, and typing `#` after picking a note lists its H1–H6 headings. Embeds reflect live unsaved edits in resident documents, open the source heading or reveal the source file in one click, preserve Obsidian syntax on save, and render in Mind Map and vector PDF exports.
 
 ---
 
@@ -172,6 +174,8 @@ Download prebuilt packages from [GitHub Releases](https://github.com/Ciao1019/Ar
 | Linux | x64 | `.deb`, `.tar.gz`, Arch Linux `.pkg.tar.zst` |
 | Linux | ARM64 | `.deb`, `.tar.gz` |
 
+> macOS `.dmg`, Windows `.exe`/`.zip`, and Linux `.tar.gz` portable installs support signed in-app automatic updates. Linux `.deb` and Arch Linux `.pkg.tar.zst` installs are managed by the system package manager and should be upgraded by installing the new package via `dpkg`/`apt` or `pacman`.
+
 ### Build from source
 
 Requires **Go 1.27.3** or newer (`GOTOOLCHAIN=auto` downloads the matching toolchain automatically):
@@ -191,7 +195,7 @@ ARCMD_HOME=/tmp/arcmd-dev CGO_ENABLED=0 go run ./cmd/arcmd
 Build a native application bundle (see [Building and releasing](docs/building.md)):
 
 ```sh
-CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo@v0.10.0 build
+CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo@v0.11.1 build
 ```
 
 ---
@@ -223,6 +227,10 @@ If ArcMD is useful to you, a **⭐ Star** in the top-right corner means a lot!
 <a href="https://github.com/Ciao1019/ArcMD/stargazers"><img src="docs/images/readme/star.gif" width="600" alt="Clicking the Star button on GitHub to star ArcMD"></a>
 
 </div>
+
+## Contributors
+
+[![Ciao1019/ArcMD on GitRanks: contributors](https://gitranks.com/badge/repo/Ciao1019/ArcMD/contributors-wall.svg?rows=5)](https://gitranks.com/repo/Ciao1019/ArcMD)
 
 ## Star History
 

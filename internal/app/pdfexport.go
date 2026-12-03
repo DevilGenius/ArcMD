@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"image"
 	"io/fs"
 	"os"
 	"path"
@@ -16,7 +17,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pdf"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
-	"github.com/Ciao1019/ArcMD/internal/space"
+	"github.com/Ciao1019/ArcMD/internal/vault"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -24,6 +25,7 @@ import (
 
 type pdfExport struct {
 	source                          *document
+	outputRoot, outputDir           string
 	title                           string
 	ed                              *editor.Editor
 	opts                            editor.Options
@@ -48,13 +50,28 @@ func (a *App) startPDF(printing bool) {
 		return
 	}
 	d.ed.UnmarkText()
-	root, rel, err := fileLocation(d.space, d.rel)
+	d.ed.FlushNoteSection()
+	if d.sourcePreviewEd != nil {
+		d.sourcePreviewEd.UnmarkText()
+		d.sourcePreviewEd.FlushNoteSection()
+	}
+	d.flushSourcePreviewEdits(false)
+	root, outDir, source, err := exportSourceDoc(d)
 	if err != nil {
 		a.notify("导出 PDF 失败。%v", err)
 		return
 	}
-	source := &document{space: &space.Space{ID: d.space.ID, Root: root}, rel: rel}
-	dir := filepath.Dir(d.fullPath())
+	_, rel, err := fileLocation(source.space, source.rel)
+	if err != nil {
+		a.notify("导出 PDF 失败。%v", err)
+		return
+	}
+	full, err := vault.Resolve(root, rel)
+	if err != nil {
+		a.notify("导出 PDF 失败。%v", err)
+		return
+	}
+	dir := filepath.Dir(full)
 	if printing {
 		dir = filepath.Join(os.TempDir(), i18n.T("ArcMD 打印"))
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -68,14 +85,10 @@ func (a *App) startPDF(printing bool) {
 		return
 	}
 	w := pdf.NewWriter(file, d.title())
-	if reg, bold, it, boldIt := editor.MathFontData(); len(reg) > 0 {
-		w.RegisterFontData(pdf.FontMath, false, false, reg)
-		w.RegisterFontData(pdf.FontMath, true, false, bold)
-		w.RegisterFontData(pdf.FontMathItalic, false, true, it)
-		w.RegisterFontData(pdf.FontMathItalic, true, true, boldIt)
-	}
-	a.pdfExport = &pdfExport{source: source, title: d.title(), ed: editor.FromDocument(d.committedForRead()), file: file,
-		writer: w, open: true, printing: printing, next: a.now.Add(time.Millisecond)}
+	editor.RegisterMathPDFFonts(w)
+	a.pdfExport = &pdfExport{source: source, outputRoot: root, outputDir: outDir, title: d.title(),
+		ed: editor.FromDocument(d.committedForRead()), file: file, writer: w,
+		open: true, printing: printing, next: a.now.Add(time.Millisecond)}
 }
 
 func (a *App) cancelPDF() {
@@ -103,7 +116,7 @@ func (a *App) pdfExportView(c *ui.Context) {
 		return
 	}
 	if job.open {
-		ui.Modal(c.Key("pdf-export"), &job.open, func() {
+		a.spaceModal(c, "pdf-export", &job.open, func(*ui.Theme) {
 			ui.Column(c).Width(300).Gap(12).Children(func() {
 				ui.Text(c, i18n.T("正在导出 PDF")).FontSize(18).FontWeight(600)
 				ui.Text(c, job.title).SingleLine().MinWidth(0).TextColor(c.Theme().TextMuted)
@@ -112,7 +125,7 @@ func (a *App) pdfExportView(c *ui.Context) {
 					status = fmt.Sprintf(i18n.T("已完成 %d / %d 页"), job.page, len(job.tops))
 				}
 				ui.Text(c, status).Label(i18n.T("导出进度"))
-				if ui.Button(c.Key("cancel-pdf"), i18n.T("取消导出")).Clicked() {
+				if a.button(c, "cancel-pdf", i18n.T("取消导出"), sbtnSecondary, false).Clicked() {
 					job.open = false
 				}
 			})
@@ -132,14 +145,15 @@ func (a *App) pdfExportView(c *ui.Context) {
 	job.next = c.Now().Add(time.Millisecond)
 	if job.tops == nil {
 		job.opts = editor.Options{
-			Width:          paperWidth,
-			Theme:          documentTheme(false),
-			Page:           pageStyle(false),
-			LoadImage:      job.source.imageResource,
-			LoadRawImage:   job.source.rawImage,
-			LoadWhiteboard: func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(job.source, url) },
-			LoadPDF:        func(url string) (*pdfdoc.Document, uint64, error) { return a.loadPDFFor(job.source, url) },
-			LoadBook:       func(url string) (*bookdoc.Document, uint64, error) { return a.loadBookFor(job.source, url) },
+			Width:           paperWidth,
+			Theme:           documentTheme(false),
+			Page:            pageStyle(false),
+			LoadImage:       func(url string) editor.ImageResource { return a.pdfImageResource(job.source, url) },
+			LoadRawImage:    func(url string) image.Image { return a.pdfRawImage(job.source, url) },
+			LoadNoteSection: func(ref string) (editor.NoteSection, error) { return a.loadNoteSectionForPDF(job.source, ref) },
+			LoadWhiteboard:  func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(job.source, url) },
+			LoadPDF:         func(url string) (*pdfdoc.Document, uint64, error) { return a.loadPDFFor(job.source, url) },
+			LoadBook:        func(url string) (*bookdoc.Document, uint64, error) { return a.loadBookFor(job.source, url) },
 			LoadDatabase: func(target string) (*database.Store, dbview.Options, uint64, error) {
 				return a.loadDatabaseFor(job.source, target)
 			},
@@ -220,23 +234,22 @@ func (a *App) finishPDF(job *pdfExport) {
 		}
 		return
 	}
-	var rel string
+	var rel, full string
+	stem := sanitizeName(job.title)
 	for i := 1; i < 1000; i++ {
-		name := sanitizeName(job.title)
+		name := stem
 		if i > 1 {
-			name = fmt.Sprintf("%s %d", name, i)
+			name = fmt.Sprintf("%s %d", stem, i)
 		}
-		rel = path.Join(path.Dir(job.source.rel), name+".pdf")
-		full, resolveErr := resolveFile(job.source.space, rel)
-		if resolveErr != nil {
-			err = resolveErr
+		rel = path.Join(job.outputDir, name+".pdf")
+		full, err = vault.Resolve(job.outputRoot, rel)
+		if err != nil {
 			break
 		}
 		err = os.Link(job.file.Name(), full)
-		if errors.Is(err, fs.ErrExist) {
-			continue
+		if !errors.Is(err, fs.ErrExist) {
+			break
 		}
-		break
 	}
 	a.discardPDF(job)
 	if err != nil {
@@ -244,16 +257,38 @@ func (a *App) finishPDF(job *pdfExport) {
 		return
 	}
 	a.notify("已导出 %s（%d 页）", rel, len(job.tops))
-	if full, rErr := resolveFile(job.source.space, rel); rErr == nil {
-		if sp := a.state.ActiveSpace(); sp != nil && !sp.IsExternal() && sp.Root != "" {
-			if job.source.space.ID == sp.ID || isInsideDir(sp.Root, full) {
-				a.refreshTree()
-			}
-		}
-		if a.win != nil {
-			mygo.Shell.ShowItemInFolder(full)
+	if sp := a.state.ActiveSpace(); sp != nil && !sp.IsExternal() && sp.Root != "" {
+		if job.source.space.ID == sp.ID || isInsideDir(sp.Root, full) {
+			a.refreshTree()
 		}
 	}
+	if a.win != nil {
+		mygo.Shell.ShowItemInFolder(full)
+	}
+}
+
+func (a *App) pdfImageResource(d *document, url string) editor.ImageResource {
+	if isRemoteImageURL(url) {
+		if cachePath := a.remoteImageCachePath(url); cachePath != "" {
+			if info, err := os.Stat(cachePath); err == nil && info.Mode().IsRegular() {
+				res := decodeLocalImageSync(cachePath)
+				res.Local = false
+				return res
+			}
+		}
+		return editor.ImageResource{Problem: editor.ImageRemote}
+	}
+	return d.imageResource(url)
+}
+
+func (a *App) pdfRawImage(d *document, url string) image.Image {
+	if isRemoteImageURL(url) {
+		if cachePath := a.remoteImageCachePath(url); cachePath != "" {
+			return decodeRawImageFile(cachePath)
+		}
+		return nil
+	}
+	return d.rawImage(url)
 }
 
 func isInsideDir(root, full string) bool {

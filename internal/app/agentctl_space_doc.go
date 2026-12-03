@@ -33,6 +33,7 @@ type spaceSummary struct {
 	Theme          space.Theme `json:"theme"`
 	Root           string      `json:"root"`
 	AttachmentsDir string      `json:"attachmentsDir,omitempty"`
+	PerDocAssets   bool        `json:"perDocAssets,omitempty"`
 	Active         bool        `json:"active"`
 	IsExternal     bool        `json:"isExternal,omitempty"`
 	Pins           []string    `json:"pins,omitempty"`
@@ -56,6 +57,7 @@ func (a *App) summarizeSpace(sp *space.Space, activeID string) spaceSummary {
 		Theme:          space.ThemeOf(sp),
 		Root:           sp.Root,
 		AttachmentsDir: sp.AttachmentsDir,
+		PerDocAssets:   sp.PerDocAssets,
 		Active:         sp.ID == activeID,
 		IsExternal:     sp.IsExternal(),
 		Pins:           slices.Clone(sp.Pins),
@@ -86,7 +88,7 @@ func (a *App) ctlStatus() (any, error) {
 		"version":      Version,
 		"liveWindow":   a.isLiveWindow(),
 		"configDir":    a.cfg.ConfigDir,
-		"documentsDir": a.cfg.DocumentsDir,
+		"documentsDir": a.defaultSpacesDir(),
 		"spaceCount":   len(a.state.Spaces),
 		"activeSpace":  activeInfo,
 		"openDocument": openDoc,
@@ -159,7 +161,7 @@ func (a *App) ctlSpaceCreate(raw []byte) (any, error) {
 	sp.SetTheme(th)
 	if p.Starter {
 		if docs, err := vault.List(root); err == nil && len(docs) == 0 {
-			if sf := starterFile(); writeStarter(root, sf) == nil {
+			if sf := starterFile(); a.writeStarter(root, sf) == nil {
 				sp.LastOpen = sf
 			}
 		}
@@ -201,6 +203,7 @@ func (a *App) ctlSpaceUpdate(raw []byte) (any, error) {
 		Intensity      *float64 `json:"intensity"`
 		Noise          *float64 `json:"noise"`
 		AttachmentsDir *string  `json:"attachmentsDir"`
+		PerDocAssets   *bool    `json:"perDocAssets"`
 		Switch         bool     `json:"switch"`
 	}
 	if err := decodeParams(raw, &p); err != nil {
@@ -252,21 +255,33 @@ func (a *App) ctlSpaceUpdate(raw []byte) (any, error) {
 			return nil, errors.New("cannot set attachments folder on External space")
 		}
 		dir := strings.TrimSpace(*p.AttachmentsDir)
-		if dir == "-" {
-			dir = ""
-		}
-		if !sp.SetAttachmentsDir(dir) {
-			return nil, fmt.Errorf("invalid attachments folder %q", *p.AttachmentsDir)
-		}
-		if sp.AttachmentsDir != "" && sp.AttachmentsDir != "." {
-			full, rErr := vault.Resolve(sp.Root, sp.AttachmentsDir)
-			if rErr != nil {
-				return nil, rErr
+		if dir == "*.assets" || dir == "${filename}.assets" {
+			sp.SetPerDocAssets(true)
+		} else {
+			if dir == "-" {
+				dir = ""
 			}
-			if mkErr := os.MkdirAll(full, 0o755); mkErr != nil {
-				return nil, mkErr
+			if !sp.SetAttachmentsDir(dir) {
+				return nil, fmt.Errorf("invalid attachments folder %q", *p.AttachmentsDir)
+			}
+			if sp.AttachmentsDir != "" && sp.AttachmentsDir != "." {
+				full, rErr := vault.Resolve(sp.Root, sp.AttachmentsDir)
+				if rErr != nil {
+					return nil, rErr
+				}
+				if mkErr := os.MkdirAll(full, 0o755); mkErr != nil {
+					return nil, mkErr
+				}
 			}
 		}
+		delete(a.pageTrees, sp.ID)
+		a.invalidateResolvedImages()
+	}
+	if p.PerDocAssets != nil {
+		if sp.IsExternal() {
+			return nil, errors.New("cannot set attachments folder on External space")
+		}
+		sp.SetPerDocAssets(*p.PerDocAssets)
 		delete(a.pageTrees, sp.ID)
 		a.invalidateResolvedImages()
 	}
@@ -308,6 +323,7 @@ func applyThemePatch(th *space.Theme, colors []string, appearance string, intens
 			cleaned[i] = strings.ToUpper(c)
 		}
 		th.Colors = cleaned
+		th.TimeGradient = false
 	}
 	if appearance != "" {
 		app := strings.ToLower(strings.TrimSpace(appearance))
@@ -315,6 +331,7 @@ func applyThemePatch(th *space.Theme, colors []string, appearance string, intens
 			return fmt.Errorf("invalid appearance %q (use auto, light, or dark)", appearance)
 		}
 		th.Appearance = app
+		th.TimeGradient = false
 	}
 	if intensity != nil {
 		th.Intensity = min(1, max(0, *intensity))
@@ -374,13 +391,7 @@ func (a *App) ctlSpaceRemove(raw []byte) (any, error) {
 	if sp.IsExternal() {
 		return nil, errors.New("cannot remove the built-in External space")
 	}
-	regularCount := 0
-	for _, item := range a.state.Spaces {
-		if !item.IsExternal() {
-			regularCount++
-		}
-	}
-	if regularCount < 2 {
+	if a.regularSpaceCount() < 2 {
 		return nil, errors.New("cannot remove the last Space in ArcMD")
 	}
 	keptRoot := sp.Root
@@ -857,7 +868,7 @@ func (a *App) ctlDocCreate(raw []byte) (any, error) {
 			if strings.TrimSpace(p.Content) != "" {
 				initial = strings.TrimRight(initial, "\n") + "\n\n" + strings.TrimSpace(p.Content) + "\n"
 			}
-			initial = applyMetadataPatch(initial, strPtrIfNotEmpty(p.Icon), strPtrIfNotEmpty(p.Cover), p.CoverY, p.Goal, p.Frontmatter)
+			initial = a.formatNewMarkdown(applyMetadataPatch(initial, strPtrIfNotEmpty(p.Icon), strPtrIfNotEmpty(p.Cover), p.CoverY, p.Goal, p.Frontmatter))
 			full, rErr := vault.Resolve(sp.Root, rel)
 			if rErr != nil {
 				return nil, rErr
@@ -923,7 +934,7 @@ func (a *App) ctlDocCreate(raw []byte) (any, error) {
 		body = "# " + title + "\n\n"
 	}
 
-	body = applyMetadataPatch(body, strPtrIfNotEmpty(p.Icon), strPtrIfNotEmpty(p.Cover), p.CoverY, p.Goal, p.Frontmatter)
+	body = a.formatNewMarkdown(applyMetadataPatch(body, strPtrIfNotEmpty(p.Icon), strPtrIfNotEmpty(p.Cover), p.CoverY, p.Goal, p.Frontmatter))
 
 	var finalRel string
 	if relPath != "" {
@@ -1377,6 +1388,10 @@ func (a *App) commitMarkdownForControl(sp *space.Space, rel, nextText string) er
 	}
 
 	prevDisk, _ := readFile(sp, rel)
+	if !strings.EqualFold(path.Ext(rel), ".arcmd") {
+		targetLE := editor.ResolveLineEnding(a.lineEndingPref(), prevDisk)
+		nextText = editor.NormalizeLineEndings(nextText, targetLE)
+	}
 	if !sp.IsExternal() && prevDisk != "" {
 		_ = history.Record(sp.Root, rel, prevDisk, time.Now().Add(-time.Second), true)
 	}
@@ -1511,16 +1526,13 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 		}
 		sources := a.renameSources(sp, rel)
 		a.releasePDFHandles(sp, rel)
-		to, renErr := renameFile(sp, rel, newName)
+		to, renErr := a.renameWithResources(sp, rel, newName)
 		if renErr != nil {
 			a.reopenResidentPDFs(sp, rel)
 			return nil, renErr
 		}
 		if to != rel {
 			a.moved(sp, rel, to)
-			if vault.IsWhiteboard(rel) || vault.IsPDF(rel) || vault.IsBook(rel) {
-				a.relinkWhiteboardEmbed(sp, rel, to)
-			}
 			if vault.IsDocument(rel) {
 				a.relink(vault.Title(rel), vault.Title(to), sources)
 			}
@@ -1566,14 +1578,14 @@ func (a *App) ctlDocOrganize(raw []byte) (any, error) {
 		}
 		if copied {
 			if origFull, rErr := resolveFile(sp, rel); rErr == nil {
-				_ = a.trashItem(origFull)
+				_ = a.trashDocOrItem(sp, rel, origFull)
 			}
 		}
 		if sp.ID == dst.ID {
 			if toDir != "" {
 				sp.SetExpanded(toDir, true)
 			}
-			a.moved(sp, rel, to)
+			a.movedAfterRelocate(sp, rel, to)
 		} else {
 			_ = history.Forget(sp.Root, rel)
 			a.state.MovedAcross(sp.ID, rel, dst.ID, to)
@@ -1772,7 +1784,7 @@ func (a *App) safeTrashInSpace(sp *space.Space, rel string) (map[string]any, err
 	}
 	kept, backedUp := a.keepDeleted(sp.ID, sp.Name, sp.Root, rel)
 	a.releasePDFHandles(sp, rel)
-	if err := a.trashItem(full); err != nil {
+	if err := a.trashDocOrItem(sp, rel, full); err != nil {
 		a.reopenResidentPDFs(sp, rel)
 		if backedUp {
 			_ = a.bin.Forget(kept)

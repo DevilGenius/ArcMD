@@ -82,7 +82,7 @@ func (a *App) pageZoomMenu(m *ui.Menu) {
 	for _, preset := range pageZoomPresets {
 		pct := pageZoomPercent(preset)
 		val := preset
-		if m.Item(fmt.Sprintf("%d%%", pct)).Radio(curPct == pct).Chosen() {
+		if menuChoiceItem(m, fmt.Sprintf("%d%%", pct), curPct == pct).Chosen() {
 			a.setPageZoom(val)
 		}
 	}
@@ -111,6 +111,6 @@ func (a *App) pageZoomButton(c *ui.Context, d *document) ui.Element {
 	b.Children(func() {
 		ui.Text(c, fmt.Sprintf("%d%%", pct)).FontSize(12).FontWeight(500).TextColor(t.Text).NoWrap()
 	})
-	b.PopoverMenuButton(a.pageZoomMenu)
+	a.menuButton(c, b, a.pageZoomMenu)
 	return b
 }

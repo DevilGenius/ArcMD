@@ -82,7 +82,7 @@ func (a *App) openInWindow(sp *space.Space, rel string) {
 			a.notify("无法打开 %s。%v", vault.Title(rel), err)
 			return
 		}
-		d = openDocument(sp, rel, text, false)
+		d = a.openDoc(sp, rel, text, false)
 	}
 	w := &docWindow{doc: d}
 	w.win = a.makeWindow(docName(d.title()), func(c *ui.Context) { a.windowView(c, w) }, func() bool { return a.closeWindow(w) })
@@ -166,6 +166,7 @@ func (a *App) backToMain(w *docWindow) {
 func (a *App) windowView(c *ui.Context, w *docWindow) {
 	paper := a.documentTheme(a.paperDark)
 	c.SetTheme(paper)
+	c.SetMenuPresentation(ui.PopoverMenus)
 	t := c.Theme()
 	d := w.doc
 	c.Root().Background(paper.Background)
@@ -178,6 +179,9 @@ func (a *App) windowView(c *ui.Context, w *docWindow) {
 	}
 	if a.pressed(c, "source") {
 		a.withDocument(d, a.toggleSource)
+	}
+	if a.pressed(c, "minimap") {
+		a.toggleMinimap()
 	}
 	if a.pressed(c, "full-width") && a.canAdjustPageWidth(d) {
 		a.withDocument(d, a.toggleFullWidth)
@@ -196,7 +200,7 @@ func (a *App) windowView(c *ui.Context, w *docWindow) {
 	ui.Column(c.Key("window-doc")).Fill().Children(func() {
 		top := ui.Row(c.Key("window-bar")).Height(max(44, bar.Height)).PaddingX(12).Gap(8).AlignItems(ui.Center).DragWindow()
 		if d.loadErr == nil && !d.isPDF() && !d.isBook() && !d.isMDZ() && !d.isDatabase() && !d.isWhiteboard() {
-			top.ContextMenu(a.customToolbarContextMenu)
+			a.contextMenu(c, top, a.customToolbarContextMenu)
 		}
 		top.Children(func() {
 			ui.Box(c).Width(bar.Left)

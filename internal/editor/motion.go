@@ -32,6 +32,15 @@ type calloutMotion struct {
 	fill, border, icon ui.Color
 }
 
+type codeCardMotion struct {
+	laidH   float32
+	dh      float32
+	open    float32
+	hover   float32
+	folded  bool
+	compact bool
+}
+
 type motionState struct {
 	caret      caretGlide
 	blocks     map[string]blockSlide
@@ -43,6 +52,7 @@ type motionState struct {
 	foldFade   map[string]float32
 	dimGlow    map[string]float32
 	callouts   map[string]calloutMotion
+	codeCards  map[string]codeCardMotion
 	seen       map[string]bool
 	dimOwner   string
 	wasDim     bool
@@ -55,6 +65,9 @@ type motionState struct {
 	resizing   bool
 	ready      bool
 	moving     bool
+
+	// Anchors are kept even when still; only nonzero table offsets need lookups.
+	tableSliding bool
 }
 
 func (e *Editor) motionWindow() (top, bottom float32) {
@@ -132,6 +145,7 @@ func (m *motionState) reset(doc *document.Document, width, padding, bodyWidth, z
 	clear(m.foldFade)
 	clear(m.dimGlow)
 	clear(m.callouts)
+	clear(m.codeCards)
 	clear(m.seen)
 	m.dimOwner = ""
 	m.wasDim = false
@@ -141,7 +155,7 @@ func (m *motionState) reset(doc *document.Document, width, padding, bodyWidth, z
 	m.bodyWidth = bodyWidth
 	m.zoom = zoom
 	m.at = now
-	m.moving = false
+	m.moving, m.tableSliding = false, false
 }
 
 // updateMotion reconciles canonical post-layout block positions with smoothed
@@ -158,6 +172,7 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 		m.foldFade = make(map[string]float32, 16)
 		m.dimGlow = make(map[string]float32, 8)
 		m.callouts = make(map[string]calloutMotion, 8)
+		m.codeCards = make(map[string]codeCardMotion, 8)
 		m.seen = make(map[string]bool, 64)
 	}
 	winTop, winBottom := e.motionWindow()
@@ -194,6 +209,7 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 			m.dimOwner = e.Engine.LeafAt(e.Caret).Owner
 		}
 		e.recordCalloutColors(true, 1)
+		e.recordCodeCards(true, 0, 1, 1)
 		e.recordTableRowAnchors(true, 1)
 		e.recordTableColAnchors(true, 1)
 		return
@@ -215,7 +231,7 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 	if dt > 0 {
 		decay = float32(math.Exp(-dt / blockSlideTau))
 	}
-	m.moving = false
+	m.moving, m.tableSliding = false, false
 
 	unfold := e.unfoldPending
 	e.unfoldPending = false
@@ -392,10 +408,15 @@ func (e *Editor) updateMotion(now time.Time, o Options) {
 	}
 
 	calloutAlpha := float32(0)
+	codeOpenAlpha := float32(0)
+	codeHoverAlpha := float32(0)
 	if dt > 0 {
 		calloutAlpha = 1 - float32(math.Exp(-dt/0.042))
+		codeOpenAlpha = 1 - float32(math.Exp(-dt/0.035))
+		codeHoverAlpha = 1 - float32(math.Exp(-dt/0.032))
 	}
 	e.recordCalloutColors(false, calloutAlpha)
+	e.recordCodeCards(false, decay, codeOpenAlpha, codeHoverAlpha)
 	e.recordTableRowAnchors(false, decay)
 	e.recordTableColAnchors(false, decay)
 	e.updateDragShifts(dt)
@@ -408,6 +429,7 @@ func (e *Editor) stepMotion(now time.Time) {
 	if e.printing || e.reduceMotion || !m.ready || m.resizing {
 		return
 	}
+	e.syncCodeCardHoverTargets()
 	plan := e.currentDragPlan()
 	if !m.moving && !plan.active {
 		m.at = now
@@ -422,7 +444,7 @@ func (e *Editor) stepMotion(now time.Time) {
 	}
 	m.at = now
 	decay := float32(math.Exp(-dt / blockSlideTau))
-	m.moving = false
+	m.moving, m.tableSliding = false, false
 	for id, b := range m.blocks {
 		if b.dy != 0 {
 			b.dy *= decay
@@ -451,7 +473,7 @@ func (e *Editor) stepMotion(now time.Time) {
 			if math.Abs(float64(tr.dy)) < motionEpsilon {
 				tr.dy = 0
 			} else {
-				m.moving = true
+				m.moving, m.tableSliding = true, true
 			}
 			m.tableRows[id] = tr
 		}
@@ -462,7 +484,7 @@ func (e *Editor) stepMotion(now time.Time) {
 			if math.Abs(float64(tc.dx)) < motionEpsilon {
 				tc.dx = 0
 			} else {
-				m.moving = true
+				m.moving, m.tableSliding = true, true
 			}
 			m.tableCols[id] = tc
 		}
@@ -507,7 +529,107 @@ func (e *Editor) stepMotion(now time.Time) {
 		}
 	}
 	e.recordCalloutColors(false, 1-float32(math.Exp(-dt/0.042)))
+	e.recordCodeCards(false, decay, 1-float32(math.Exp(-dt/0.035)), 1-float32(math.Exp(-dt/0.032)))
 	e.updateDragShifts(dt)
+}
+
+func (e *Editor) syncCodeCardHoverTargets() {
+	m := &e.motion
+	if m.codeCards == nil {
+		return
+	}
+	e.visibleDecRange(func(i int) {
+		d := e.indexedDecoration(i)
+		if d.kind != "code" || d.id == "" {
+			return
+		}
+		targetHover := float32(0)
+		if e.hovered(d.rect, 0) || (e.langOpen && e.langID == d.id) {
+			targetHover = 1
+		}
+		if cm, ok := m.codeCards[d.id]; ok {
+			if math.Abs(float64(targetHover-cm.hover)) >= 0.01 {
+				m.moving = true
+			}
+		} else if targetHover > 0 {
+			m.moving = true
+		}
+	})
+}
+
+func (e *Editor) recordCodeCards(snap bool, decay, openAlpha, hoverAlpha float32) {
+	m := &e.motion
+	if m.codeCards == nil {
+		return
+	}
+	clear(m.seen)
+	e.visibleDecRange(func(i int) {
+		d := e.indexedDecoration(i)
+		if d.kind != "code" || d.id == "" {
+			return
+		}
+		m.seen[d.id] = true
+		targetOpen := float32(1)
+		if d.codeFolded {
+			targetOpen = 0
+		}
+		targetHover := float32(0)
+		if e.hovered(d.rect, 0) || (e.langOpen && e.langID == d.id) {
+			targetHover = 1
+		}
+		cur, ok := m.codeCards[d.id]
+		if snap || !ok {
+			m.codeCards[d.id] = codeCardMotion{
+				laidH:   d.rect.H,
+				dh:      0,
+				open:    targetOpen,
+				hover:   targetHover,
+				folded:  d.codeFolded,
+				compact: d.codeCompact,
+			}
+			return
+		}
+		dh := cur.dh * decay
+		if cur.folded != d.codeFolded || cur.compact != d.codeCompact {
+			dh = (cur.laidH + cur.dh) - d.rect.H
+		}
+		if math.Abs(float64(dh)) > 900 || math.Abs(float64(dh)) < motionEpsilon {
+			dh = 0
+		} else {
+			m.moving = true
+		}
+		open := cur.open
+		if openAlpha > 0 {
+			open += (targetOpen - open) * openAlpha
+		}
+		if math.Abs(float64(targetOpen-open)) < 0.01 {
+			open = targetOpen
+		} else {
+			m.moving = true
+		}
+		hover := cur.hover
+		if hoverAlpha > 0 {
+			hover += (targetHover - hover) * hoverAlpha
+		}
+		if math.Abs(float64(targetHover-hover)) < 0.01 {
+			hover = targetHover
+		} else {
+			m.moving = true
+		}
+		m.codeCards[d.id] = codeCardMotion{
+			laidH:   d.rect.H,
+			dh:      dh,
+			open:    open,
+			hover:   hover,
+			folded:  d.codeFolded,
+			compact: d.codeCompact,
+		}
+	})
+	for id := range m.codeCards {
+		if !m.seen[id] {
+			delete(m.codeCards, id)
+		}
+	}
 }
 
 func colorClose(a, b ui.Color) bool {
@@ -587,7 +709,7 @@ func (e *Editor) recordTableRowAnchors(snap bool, decay float32) {
 				dy = -min(18, h*0.45)
 			}
 			if dy != 0 {
-				m.moving = true
+				m.moving, m.tableSliding = true, true
 			}
 			m.tableRows[tr.ID] = blockSlide{laidY: y, dy: dy}
 		}
@@ -630,7 +752,7 @@ func (e *Editor) recordTableColAnchors(snap bool, decay float32) {
 				dx = -min(18, w*0.35)
 			}
 			if dx != 0 {
-				m.moving = true
+				m.moving, m.tableSliding = true, true
 			}
 			m.tableCols[cell.ID] = blockSlide{laidX: x, dx: dx}
 		}
@@ -781,7 +903,8 @@ func (e *Editor) visualOffset(r row) (dx, dy float32) {
 	if ind, ok := m.indents[blockID]; ok {
 		dx += ind.dx
 	}
-	if blockID != ownerID && r.leaf.Block.Kind == "cell" {
+	if blockID != ownerID && r.leaf.Block.Kind == "cell" &&
+		(m.tableSliding || e.tableDrag.active && e.tableDrag.id == ownerID || e.tableColDrag.active && e.tableColDrag.id == ownerID) {
 		if _, rowIdx, colIdx, ok := e.Doc.CellAt(blockID); ok {
 			dy += e.tableRowVisualDY(ownerID, rowIdx)
 			if e.tableDrag.active && e.tableDrag.id == ownerID && e.tableDrag.from == rowIdx {
@@ -817,13 +940,12 @@ func (e *Editor) tableRowVisualDY(tableID string, rowIdx int) float32 {
 	if e.printing || e.reduceMotion {
 		return 0
 	}
-	var dy float32
-	if b := e.blockByID(tableID); b != nil && rowIdx >= 0 && rowIdx < len(b.Children) {
-		if slide, ok := e.motion.tableRows[b.Children[rowIdx].ID]; ok {
-			dy += slide.dy
+	dy := e.tableDragShift(tableID, rowIdx)
+	if e.motion.tableSliding {
+		if b := e.blockByID(tableID); b != nil && rowIdx >= 0 && rowIdx < len(b.Children) {
+			dy += e.motion.tableRows[b.Children[rowIdx].ID].dy
 		}
 	}
-	dy += e.tableDragShift(tableID, rowIdx)
 	return dy
 }
 
@@ -831,13 +953,12 @@ func (e *Editor) tableColVisualDX(tableID string, colIdx int) float32 {
 	if e.printing || e.reduceMotion {
 		return 0
 	}
-	var dx float32
-	if b := e.blockByID(tableID); b != nil && len(b.Children) > 0 && colIdx >= 0 && colIdx < len(b.Children[0].Children) {
-		if slide, ok := e.motion.tableCols[b.Children[0].Children[colIdx].ID]; ok {
-			dx += slide.dx
+	dx := e.tableColDragShift(tableID, colIdx)
+	if e.motion.tableSliding {
+		if b := e.blockByID(tableID); b != nil && len(b.Children) > 0 && colIdx >= 0 && colIdx < len(b.Children[0].Children) {
+			dx += e.motion.tableCols[b.Children[0].Children[colIdx].ID].dx
 		}
 	}
-	dx += e.tableColDragShift(tableID, colIdx)
 	return dx
 }
 

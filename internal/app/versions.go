@@ -293,29 +293,28 @@ func (a *App) versionsView(c *ui.Context) {
 		}
 		return
 	}
-	t := c.Theme()
 	if len(v.versions) > 0 && v.shown == "" {
 		a.selectVersion(0)
 	}
-	ui.Modal(c.Key("versions"), &v.open, func() {
+	a.spaceModal(c, "versions", &v.open, func(t *ui.Theme) {
 		ui.Column(c.Key("versions-body")).Size(760, 500).Gap(12).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
 				ui.Icon(c, iconHistory).FontSize(16).TextColor(t.TextMuted)
 				ui.Text(c, i18n.T("版本历史 · ")+v.for_.title()).FontSize(16).FontWeight(600).Grow(1).SingleLine().MinWidth(0)
-				if ui.Button(c.Key("version-milestone-new"), i18n.T("保存里程碑…")).Clicked() {
+				if a.button(c, "version-milestone-new", i18n.T("保存里程碑…"), sbtnSecondary, false).Clicked() {
 					v.creating = !v.creating
 					v.createLabel = ""
 					v.createFocused = false
 				}
 				if v.doc != nil || v.boardScene != nil {
-					if ui.PrimaryButton(c.Key("version-restore"), i18n.T("恢复此版本")).Clicked() {
+					if a.button(c, "version-restore", i18n.T("恢复此版本"), sbtnPrimary, false).Clicked() {
 						a.restoreVersion()
 					}
 				}
 			})
 			if v.creating {
 				ui.Row(c.Key("version-milestone-bar")).AlignItems(ui.Center).Gap(8).Children(func() {
-					in := ui.TextInput(c.Key("version-milestone-input"), &v.createLabel).
+					in := a.textInput(c.Key("version-milestone-input"), &v.createLabel).
 						Placeholder(i18n.T("里程碑名称（如：定稿 v1）")).
 						Label(i18n.T("里程碑名称（如：定稿 v1）")).
 						Background(field(t)).Grow(1).MinWidth(0).Padding(6, 10)
@@ -328,12 +327,11 @@ func (a *App) versionsView(c *ui.Context) {
 					if in.Submitted() {
 						a.createMilestone()
 					}
-					saveBtn := ui.PrimaryButton(c.Key("version-milestone-save"), i18n.T("保存")).
-						Disabled(strings.TrimSpace(v.createLabel) == "")
+					saveBtn := a.button(c, "version-milestone-save", i18n.T("保存"), sbtnPrimary, strings.TrimSpace(v.createLabel) == "")
 					if saveBtn.Clicked() {
 						a.createMilestone()
 					}
-					if ui.Button(c.Key("version-milestone-cancel"), i18n.T("取消")).Clicked() {
+					if a.button(c, "version-milestone-cancel", i18n.T("取消"), sbtnSecondary, false).Clicked() {
 						v.creating, v.createLabel, v.createFocused = false, "", false
 					}
 				})
@@ -385,18 +383,19 @@ func (a *App) versionsView(c *ui.Context) {
 							shownCount++
 							if v.renamingFile == ver.File {
 								ui.Row(c.Key("version-rename-row:"+ver.File)).Padding(4, 6).Children(func() {
-									in := ui.TextInput(c.Key("version-rename:"+ver.File), &v.renameLabel).
-										Placeholder(i18n.T("里程碑名称（如：定稿 v1）")).
+									in, menuOpen := a.textInputMenu(c.Key("version-rename:"+ver.File), &v.renameLabel)
+									in.Placeholder(i18n.T("里程碑名称（如：定稿 v1）")).
 										Label(i18n.T("命名里程碑…")).
 										Background(field(t)).Grow(1).MinWidth(0).Padding(4, 8)
 									if !v.renameFocused {
 										in.Focus()
 									}
-									left := v.renameFocused && !in.Focused()
-									if in.Focused() {
+									focused := in.Focused() || menuOpen
+									left := v.renameFocused && !focused
+									if focused {
 										v.renameFocused = true
 									}
-									if in.Submitted() || left {
+									if (!menuOpen && in.Submitted()) || left {
 										a.renameMilestone(ver.File)
 									}
 								})
@@ -410,8 +409,8 @@ func (a *App) versionsView(c *ui.Context) {
 							case rowWrap.Hovered():
 								rowWrap.Background(hoverFill(t))
 							}
-							rowWrap.ContextMenu(func(m *ui.Menu) {
-								if m.Item(i18n.T("命名里程碑…")).Chosen() {
+							a.contextMenu(c, rowWrap, func(m *ui.Menu) {
+								if menuItem(m, iconPencil, i18n.T("命名里程碑…")).Chosen() {
 									v.renamingFile, v.renameLabel, v.renameFocused = ver.File, ver.Label, false
 								}
 							})

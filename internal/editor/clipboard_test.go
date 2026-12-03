@@ -2,7 +2,6 @@ package editor
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -189,14 +188,13 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 		t.Fatal("missing bounds for selection start")
 	}
 	tt.RightClickAt(rect.X+4, rect.Y+rect.H/2)
-	menu := tt.Menu()
-	for _, want := range []string{"剪切", "复制", "粘贴", "粘贴为纯文本", "全选", "加粗", "斜体", "清除样式", "插入表格"} {
-		if !slices.Contains(menu, want) {
-			t.Fatalf("context menu %v missing %q", menu, want)
+	for _, want := range []string{"加粗", "斜体", "下划线", "删除线", "行内代码", "添加链接", "清除样式", "剪切", "复制", "粘贴", "粘贴为纯文本", "插入元素", "全选"} {
+		if _, ok := tt.Access(want); !ok {
+			t.Fatalf("context menu missing %q", want)
 		}
 	}
-	if err := tt.ChooseMenuItem("复制"); err != nil {
-		t.Fatalf("choose 复制: %v", err)
+	if err := tt.Click("复制"); err != nil {
+		t.Fatalf("click 复制: %v", err)
 	}
 	if got := tt.Clipboard(); got != "world" {
 		t.Fatalf("clipboard after context copy = %q; want %q", got, "world")
@@ -208,8 +206,8 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 
 	// Cut via right-click context menu removes the selected text.
 	tt.RightClickAt(rect.X+4, rect.Y+rect.H/2)
-	if err := tt.ChooseMenuItem("剪切"); err != nil {
-		t.Fatalf("choose 剪切: %v", err)
+	if err := tt.Click("剪切"); err != nil {
+		t.Fatalf("click 剪切: %v", err)
 	}
 	if got := e.Doc.Blocks[0].Text(); got != "Hello " {
 		t.Fatalf("first block after cut = %q; want %q", got, "Hello ")
@@ -220,10 +218,14 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 
 	// With no selection, Cut and Copy are disabled, while Paste works at the right-clicked location.
 	tt.RightClickAt(rect.X+4, rect.Y+rect.H/2)
-	if err := tt.ChooseMenuItem("复制"); err == nil {
-		t.Fatal("expected 复制 to be disabled with empty selection")
+	if info, ok := tt.Access("复制"); !ok || !info.Disabled {
+		t.Fatalf("expected 复制 to be disabled with empty selection, got ok=%v info=%+v", ok, info)
 	}
-	tt.CloseMenu()
+	if info, ok := tt.Access("剪切"); !ok || !info.Disabled {
+		t.Fatalf("expected 剪切 to be disabled with empty selection, got ok=%v info=%+v", ok, info)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
 	tt.SetClipboardData(transfer.New(transfer.NewItem(
 		transfer.Bytes(transfer.Text, []byte("**bold**")),
@@ -235,8 +237,8 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 		t.Fatal("missing bounds for end of first line")
 	}
 	tt.RightClickAt(caretRect.X+2, caretRect.Y+caretRect.H/2)
-	if err := tt.ChooseMenuItem("粘贴"); err != nil {
-		t.Fatalf("choose 粘贴: %v", err)
+	if err := tt.Click("粘贴"); err != nil {
+		t.Fatalf("click 粘贴: %v", err)
 	}
 	if got := e.Doc.Blocks[0].Text(); got != "Hello bold" {
 		t.Fatalf("first block after rich paste = %q; want %q", got, "Hello bold")
@@ -253,8 +255,8 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 		t.Fatal("missing bounds for start of document")
 	}
 	tt.RightClickAt(topRect.X+2, topRect.Y+topRect.H/2)
-	if err := tt.ChooseMenuItem("粘贴为纯文本"); err != nil {
-		t.Fatalf("choose 粘贴为纯文本: %v", err)
+	if err := tt.Click("粘贴为纯文本"); err != nil {
+		t.Fatalf("click 粘贴为纯文本: %v", err)
 	}
 	if got := e.Doc.Blocks[0].Text(); got != "**bold**Hello bold" {
 		t.Fatalf("first block after plain paste = %q; want %q", got, "**bold**Hello bold")
@@ -265,8 +267,8 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 
 	// Select All via context menu selects the entire document in one step.
 	tt.RightClickAt(topRect.X+2, topRect.Y+topRect.H/2)
-	if err := tt.ChooseMenuItem("全选"); err != nil {
-		t.Fatalf("choose 全选: %v", err)
+	if err := tt.Click("全选"); err != nil {
+		t.Fatalf("click 全选: %v", err)
 	}
 	if got := e.Selection().Range; got != (ui.TextInputRange{Start: 0, End: e.Len()}) {
 		t.Fatalf("selection after context 全选 = %+v; want 0..%d", got, e.Len())
@@ -276,17 +278,18 @@ func TestBodyContextMenuClipboardAndSelection(t *testing.T) {
 	e.ReadOnly = true
 	tt.Frame()
 	tt.RightClickAt(topRect.X+2, topRect.Y+topRect.H/2)
-	roMenu := tt.Menu()
-	if !slices.Contains(roMenu, "复制") || !slices.Contains(roMenu, "全选") {
-		t.Fatalf("read-only menu %v missing 复制 or 全选", roMenu)
-	}
-	for _, hidden := range []string{"剪切", "粘贴", "粘贴为纯文本", "加粗", "斜体", "清除样式", "插入表格"} {
-		if slices.Contains(roMenu, hidden) {
-			t.Fatalf("read-only menu %v should not include %q", roMenu, hidden)
+	for _, want := range []string{"复制", "全选"} {
+		if _, ok := tt.Access(want); !ok {
+			t.Fatalf("read-only menu missing %q", want)
 		}
 	}
-	if err := tt.ChooseMenuItem("复制"); err != nil {
-		t.Fatalf("choose read-only 复制: %v", err)
+	for _, hidden := range []string{"剪切", "粘贴", "粘贴为纯文本", "加粗", "斜体", "清除样式", "插入元素", "清除背景"} {
+		if _, ok := tt.Access(hidden); ok {
+			t.Fatalf("read-only menu should not include %q", hidden)
+		}
+	}
+	if err := tt.Click("复制"); err != nil {
+		t.Fatalf("click read-only 复制: %v", err)
 	}
 	if got := tt.Clipboard(); !strings.Contains(got, "Second line") {
 		t.Fatalf("read-only copy clipboard = %q; want document content", got)
@@ -584,6 +587,31 @@ td {color:black;font-weight:400;font-style:normal;text-decoration:none;text-alig
 		}
 		if len(e.Doc.Blocks) != 1 || e.Doc.Blocks[0].Kind != "table" || e.Doc.Blocks[0].Children[0].Children[0].ColSpan != 2 {
 			t.Fatalf("PasteAsTable blocks = %+v", e.Doc.Blocks)
+		}
+	})
+
+	t.Run("pasting rich HTML with extensionless remote img creates an image block, not a link", func(t *testing.T) {
+		e, tt := newTester("")
+		focus(e, tt)
+		imgURL := "https://cdn.example.com/2335/f4cfba3e-48e8-496b-98c2-a036b424d923"
+		richHTML := `<ol start="3"><li>让人做审美裁判，让 AI 做编码打手</li></ol><p>从小处着手</p><p><img alt="image.png" src="` + imgURL + `"></p>`
+		tt.SetClipboardData(transfer.New(transfer.NewItem(
+			transfer.Bytes(transfer.HTML, []byte(richHTML)),
+			transfer.Bytes(transfer.Text, []byte("3. 让人做审美裁判，让 AI 做编码打手\n从小处着手\n")),
+		)))
+		tt.Key(ui.Cmd, ui.KeyV)
+		if err := e.Doc.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		if len(e.Doc.Blocks) != 3 {
+			t.Fatalf("blocks = %d; want 3 (%+v)", len(e.Doc.Blocks), e.Doc.Blocks)
+		}
+		img := e.Doc.Blocks[2]
+		if img.Kind != "image" || img.URL != imgURL || img.Text() != "image.png" {
+			t.Fatalf("pasted image block = {Kind:%q URL:%q Text:%q Runs:%+v}; want image block", img.Kind, img.URL, img.Text(), img.Runs)
+		}
+		if md := ExportMarkdown(e.Doc); !strings.Contains(md, "![image.png]("+imgURL+")") {
+			t.Fatalf("ExportMarkdown did not emit image syntax:\n%s", md)
 		}
 	})
 }

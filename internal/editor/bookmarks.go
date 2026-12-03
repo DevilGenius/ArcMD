@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -23,6 +24,12 @@ const (
 	// how long the mark then takes to go.
 	flashHold = 400 * time.Millisecond
 	flashFade = 800 * time.Millisecond
+	// FlashHold and FlashFade expose block flash timing for paired views
+	// (such as Markdown source split mode) so both panes fade in unison.
+	FlashHold = flashHold
+	FlashFade = flashFade
+	// frontmatterFlashID identifies the YAML frontmatter region in paintFlash.
+	frontmatterFlashID = "__frontmatter__"
 	// excerptRunes is how much of a block's text an excerpt keeps.
 	excerptRunes = 80
 )
@@ -44,11 +51,15 @@ type bookmarkState struct {
 	ghost string
 	// reveal is the block RevealBlock asked for, scrolled to once laid out;
 	// quiet skips moving focus/flashing when syncing reading mode scroll;
+	// locate keeps already-visible blocks steady and optionally flashes;
 	// flash the block lit up since flashAt.
-	reveal  string
-	quiet   bool
-	flash   string
-	flashAt time.Time
+	reveal      string
+	quiet       bool
+	locate      bool
+	locateFrac  float32
+	locateFlash bool
+	flash       string
+	flashAt     time.Time
 	// renaming is the outline entry whose label is being typed.
 	renaming, name string
 	focused        bool
@@ -124,6 +135,11 @@ func BlockExcerpt(b *document.Block) string {
 // BookmarkTarget is the top-level block a bookmark at the caret marks.
 func (e *Editor) BookmarkTarget() *document.Block {
 	e.sync()
+	if len(e.blocks.ids) > 0 {
+		if b := e.blockByID(e.blocks.ids[0]); b != nil {
+			return b
+		}
+	}
 	return e.blockByID(e.Engine.LeafAt(e.Caret).Owner)
 }
 
@@ -149,6 +165,8 @@ func (e *Editor) RevealBlock(id string) {
 	e.sync()
 	e.bookmarks.reveal = id
 	e.bookmarks.quiet = false
+	e.bookmarks.locate = false
+	e.bookmarks.locateFlash = false
 	e.RequestFocus = true
 }
 
@@ -160,33 +178,186 @@ func (e *Editor) ScrollToBlock(id string) {
 	}
 	e.bookmarks.reveal = id
 	e.bookmarks.quiet = true
+	e.bookmarks.locate = false
+	e.bookmarks.locateFlash = false
 }
 
-// ActiveOrTopBlockID returns the top-level block owning the caret when it is
-// currently in view, or else the topmost block visible in the viewport.
-func (e *Editor) ActiveOrTopBlockID() string {
-	owner := e.Engine.LeafAt(e.Caret).Owner
-	if len(e.handles) == 0 {
-		if owner != "" {
-			return owner
-		}
-		if len(e.Doc.Blocks) > 0 {
-			return e.Doc.Blocks[0].ID
-		}
-		return ""
+// LocateBlock brings a top-level block into comfortable view when clipped or
+// off-screen (without stealing selection or focus), keeping the scroll steady
+// when the block is already visible, and optionally flashes it briefly.
+func (e *Editor) LocateBlock(id string, relFrac float32, flash bool) {
+	if id == "" || e.blockByID(id) == nil {
+		return
 	}
+	e.bookmarks.reveal = id
+	e.bookmarks.quiet = true
+	e.bookmarks.locate = true
+	e.bookmarks.locateFrac = min(max(relFrac, 0), 1)
+	e.bookmarks.locateFlash = flash
+}
+
+// LocateFrontmatter scrolls to the YAML frontmatter region at the top of the
+// page when off-screen and optionally flashes it briefly.
+func (e *Editor) LocateFrontmatter(flash bool) {
+	e.bookmarks.reveal = frontmatterFlashID
+	e.bookmarks.quiet = true
+	e.bookmarks.locate = true
+	e.bookmarks.locateFrac = 0
+	e.bookmarks.locateFlash = flash
+}
+
+// FlashingBlock returns the ID of the block currently highlighted by a flash
+// animation, or "" when no flash is active.
+func (e *Editor) FlashingBlock() string {
+	return e.bookmarks.flash
+}
+
+// SourceAnchor describes the user's current position in the rich editor for
+// locating the corresponding line and offset in Markdown source mode.
+type SourceAnchor struct {
+	BlockID   string
+	LeafID    string
+	UTF16Off  int
+	FromCaret bool
+}
+
+// CaretSourceAnchor returns the active block selection or caret position in the
+// rich editor without falling back to the viewport top when scrolled away.
+func (e *Editor) CaretSourceAnchor() SourceAnchor {
+	if len(e.blocks.ids) > 0 {
+		id := e.blocks.ids[0]
+		if e.blockByID(id) != nil {
+			return SourceAnchor{BlockID: id}
+		}
+	}
+	leaf := e.Engine.LeafAt(e.Caret)
+	owner := leaf.Owner
+	leafID := ""
+	if leaf.Block != nil {
+		leafID = leaf.Block.ID
+	}
+	if owner != "" {
+		return SourceAnchor{
+			BlockID:   owner,
+			LeafID:    leafID,
+			UTF16Off:  max(0, e.Caret-leaf.Start),
+			FromCaret: true,
+		}
+	}
+	if len(e.Doc.Blocks) > 0 {
+		return SourceAnchor{BlockID: e.Doc.Blocks[0].ID}
+	}
+	return SourceAnchor{}
+}
+
+// ResolveClickAnchor resolves the most recent primary pointer press in the
+// editor (updating *seenSeq when a surface press occurred) to a SourceAnchor,
+// including YAML frontmatter and side-margin or handle clicks.
+func (e *Editor) ResolveClickAnchor(seenSeq *uint64) SourceAnchor {
+	ca := e.CaretSourceAnchor()
+	if seenSeq != nil && e.clickSeq != *seenSeq {
+		*seenSeq = e.clickSeq
+		py := e.clickPoint.Y
+		if len(e.handles) > 0 && py < e.indexedHandle(0).top-8 && e.Doc.Frontmatter != "" && !e.hideFrontmatter {
+			return SourceAnchor{}
+		}
+		if hi := sort.Search(len(e.handles), func(i int) bool { return e.indexedHandle(i).top > py+4 }) - 1; hi >= 0 {
+			hid := e.indexedHandle(hi).id
+			if ca.BlockID == hid {
+				return ca
+			}
+			return SourceAnchor{BlockID: hid}
+		}
+		return ca
+	}
+	if e.Doc.Frontmatter != "" && !e.hideFrontmatter && e.Scroll.Y < 48 && len(e.handles) > 0 && !e.focused {
+		return SourceAnchor{}
+	}
+	return ca
+}
+
+// SourceAnchor returns the active reading or editing position in the rich
+// editor: the selected block when block selection is in view, the caret's leaf
+// and UTF-16 offset when the caret is in view, or else the topmost visible
+// top-level block in the viewport.
+func (e *Editor) SourceAnchor() SourceAnchor {
 	viewY := e.Scroll.Y
 	if e.scrollGlide.active {
 		viewY = e.scrollGlide.to
 	}
-	if owner != "" && e.Caret > 0 && viewY == 0 {
-		return owner
+	if e.outlineState.jump.id != "" {
+		viewY = e.outlineState.jump.to
 	}
-	if owner != "" && e.viewport > 0 {
-		if span, ok := e.blockSpan(owner); ok {
-			if span.Y+span.H >= viewY-32 && span.Y <= viewY+e.viewport+32 {
-				return owner
+	if e.bookmarks.reveal != "" {
+		if hi, ok := e.handleIDs[e.bookmarks.reveal]; ok {
+			viewY = max(0, e.indexedHandle(hi).top-24)
+		}
+	}
+	inView := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		if len(e.handles) == 0 {
+			return true
+		}
+		if e.viewport <= 0 {
+			return false
+		}
+		span, ok := e.blockSpan(id)
+		return ok && span.Y+span.H >= viewY-32 && span.Y <= viewY+e.viewport+32
+	}
+	if len(e.blocks.ids) > 0 {
+		id := e.blocks.ids[0]
+		if e.blockByID(id) != nil && (len(e.handles) == 0 || viewY == 0 || inView(id)) {
+			return SourceAnchor{BlockID: id}
+		}
+	}
+	leaf := e.Engine.LeafAt(e.Caret)
+	owner := leaf.Owner
+	leafID := ""
+	if leaf.Block != nil {
+		leafID = leaf.Block.ID
+	}
+	caretAnchor := SourceAnchor{
+		BlockID:   owner,
+		LeafID:    leafID,
+		UTF16Off:  max(0, e.Caret-leaf.Start),
+		FromCaret: owner != "",
+	}
+	if len(e.handles) == 0 {
+		if owner != "" {
+			return caretAnchor
+		}
+		if len(e.Doc.Blocks) > 0 {
+			return SourceAnchor{BlockID: e.Doc.Blocks[0].ID}
+		}
+		return SourceAnchor{}
+	}
+	if owner != "" && e.Caret > 0 && viewY == 0 {
+		return caretAnchor
+	}
+	if owner != "" && inView(owner) {
+		// For tall blocks (such as long code blocks or tables) whose top is
+		// scrolled above the viewport, confirm the caret row itself is in view
+		// before preferring the caret over the topmost visible block.
+		if leafID != "" && e.viewport > 0 {
+			if ri, ok := e.rowIDs[leafID]; ok {
+				r := e.indexedRow(ri)
+				caretY, caretH := r.y, max(r.rect.H, 20)
+				if r.layout != nil {
+					c := r.layout.Caret(max(0, e.Caret-leaf.Start))
+					caretY, caretH = r.y+c.Y, max(c.H, 20)
+				}
+				if caretY+caretH >= viewY-32 && caretY <= viewY+e.viewport+32 {
+					return caretAnchor
+				}
+				// Caret is scrolled off-screen inside a tall block; fall
+				// through to the topmost visible block.
+			} else {
+				return caretAnchor
 			}
+		} else {
+			return caretAnchor
 		}
 	}
 	for j := range e.handles {
@@ -196,10 +367,16 @@ func (e *Editor) ActiveOrTopBlockID() string {
 			bottom = e.indexedHandle(j + 1).top
 		}
 		if bottom >= viewY+16 {
-			return h.id
+			return SourceAnchor{BlockID: h.id}
 		}
 	}
-	return e.handles[len(e.handles)-1].id
+	return SourceAnchor{BlockID: e.handles[len(e.handles)-1].id}
+}
+
+// ActiveOrTopBlockID returns the top-level block owning the caret when it is
+// currently in view, or else the topmost block visible in the viewport.
+func (e *Editor) ActiveOrTopBlockID() string {
+	return e.SourceAnchor().BlockID
 }
 
 // revealPending scrolls to the block RevealBlock asked for, once the page
@@ -209,10 +386,69 @@ func (e *Editor) revealPending(c *ui.Context) {
 	if b.reveal == "" {
 		return
 	}
-	id, quiet := b.reveal, b.quiet
-	b.reveal, b.quiet = "", false
-	if hi, ok := e.handleIDs[id]; ok {
+	id, quiet, locate, locateFrac, locateFlash := b.reveal, b.quiet, b.locate, b.locateFrac, b.locateFlash
+	b.reveal, b.quiet, b.locate, b.locateFrac, b.locateFlash = "", false, false, 0, false
+	if id == frontmatterFlashID {
+		if e.Scroll.Y > 24 {
+			e.scrollGlide = scrollGlideState{}
+			e.Scroll.Y = 0
+			c.After(0)
+		}
+		if locateFlash && e.Doc.Frontmatter != "" && !e.hideFrontmatter {
+			b.flash, b.flashAt = frontmatterFlashID, c.Now()
+			c.After(0)
+		}
+		return
+	}
+	hi, ok := e.handleIDs[id]
+	if !ok && quiet {
+		// Hidden under a folded heading or toggle: scroll to the nearest preceding visible block.
+		for i, blk := range e.Doc.Blocks {
+			if blk.ID == id {
+				for k := i - 1; k >= 0; k-- {
+					if prev, has := e.handleIDs[e.Doc.Blocks[k].ID]; has {
+						hi, ok = prev, true
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+	if ok {
 		h := *e.indexedHandle(hi)
+		if locate {
+			bottom := e.contentEnd
+			if hi+1 < len(e.handles) {
+				bottom = e.indexedHandle(hi + 1).top
+			}
+			bh := max(24, bottom-h.top)
+			vp := e.viewport
+			if vp <= 96 {
+				e.scrollGlide = scrollGlideState{}
+				e.Scroll.Y = max(0, h.top-48)
+				c.After(0)
+			} else if bh <= vp-48 {
+				if h.top < e.Scroll.Y+24 || bottom > e.Scroll.Y+vp-24 {
+					pad := min(120, vp*0.24)
+					e.scrollGlide = scrollGlideState{}
+					e.Scroll.Y = min(e.outlineState.scrollMax, max(0, h.top-pad))
+					c.After(0)
+				}
+			} else {
+				targetY := h.top + locateFrac*bh
+				if targetY < e.Scroll.Y+32 || targetY > e.Scroll.Y+vp-48 {
+					e.scrollGlide = scrollGlideState{}
+					e.Scroll.Y = min(e.outlineState.scrollMax, max(0, targetY-vp*0.28))
+					c.After(0)
+				}
+			}
+			if locateFlash {
+				b.flash, b.flashAt = h.id, c.Now()
+				c.After(0)
+			}
+			return
+		}
 		if quiet {
 			e.scrollGlide = scrollGlideState{}
 			e.Scroll.Y = max(0, h.top-48)
@@ -229,6 +465,19 @@ func (e *Editor) revealPending(c *ui.Context) {
 // blockSpan is the band of the page a top-level block takes, from its top
 // to the next block's.
 func (e *Editor) blockSpan(id string) (ui.Rect, bool) {
+	if id == frontmatterFlashID {
+		if e.Doc.Frontmatter == "" || e.hideFrontmatter {
+			return ui.Rect{}, false
+		}
+		bottom := e.contentEnd
+		if len(e.handles) > 0 {
+			bottom = e.indexedHandle(0).top
+		}
+		if bottom <= 16 {
+			return ui.Rect{}, false
+		}
+		return ui.Rect{X: e.padding - 8, Y: 12, W: e.bodyWidth() + 16, H: max(28, bottom-20)}, true
+	}
 	if j, ok := e.handleIDs[id]; ok {
 		h := *e.indexedHandle(j)
 		bottom := e.contentEnd
@@ -374,15 +623,16 @@ func (e *Editor) bookmarkSection(c *ui.Context) {
 	if len(blocks) == 0 {
 		return
 	}
+	m := e.outlineMetrics()
 	t := c.Theme()
-	ui.Row(c.Key("outline-bookmarks")).Height(outlineRow).Padding(0, 8, 0, 8).Margin(12, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+	ui.Row(c.Key("outline-bookmarks")).Height(m.row).Padding(0, 8, 0, 8).Margin(12, 0, 0, 0).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("书签 · ")+itoa(len(blocks))).FontSize(12).FontWeight(500).TextColor(t.Text.Alpha(.5))
 	})
 	for _, block := range blocks {
 		id := block.ID
 		title := b.marks[id]
 		var formula *tex.Box
-		height := float32(outlineRow)
+		height := m.row
 		if title == "" {
 			title = BlockExcerpt(block)
 			if block.Kind == "math" && strings.TrimSpace(block.Text()) != "" {
@@ -396,22 +646,24 @@ func (e *Editor) bookmarkSection(c *ui.Context) {
 			}
 		}
 		if b.renaming == id {
-			input := ui.TextInput(c.Key("bookmark-name:"+id), &b.name).Placeholder(BlockExcerpt(block)).
+			input, menuOpen := e.textInputMenu(c.Key("bookmark-name:"+id), &b.name)
+			input.Placeholder(BlockExcerpt(block)).
 				Label(i18n.T("书签名称")).FontSize(14).Padding(4, 8)
 			// The field asks for the focus until it has it; only then does
 			// leaving it keep the name.
 			if !b.focused {
 				input.Focus()
 			}
-			left := b.focused && !input.Focused()
-			if input.Focused() {
+			focused := input.Focused() || menuOpen
+			left := b.focused && !focused
+			if focused {
 				b.focused = true
 			}
 			switch {
-			case input.Submitted():
+			case !menuOpen && input.Submitted():
 				b.label(id, strings.TrimSpace(b.name))
 				b.renaming = ""
-			case c.Shortcut(0, ui.KeyEscape):
+			case !menuOpen && c.Shortcut(0, ui.KeyEscape):
 				b.renaming = ""
 			case left:
 				// Leaving the field keeps what was typed, as the sidebar's
@@ -421,20 +673,20 @@ func (e *Editor) bookmarkSection(c *ui.Context) {
 			}
 			continue
 		}
-		row := ui.ButtonBase(c.Key("outline-bookmark:"+id)).Height(height).Radius(6).Padding(0, 4, 0, 8).
+		row := ui.ButtonBase(c.Key("outline-bookmark:"+id)).Height(height).Radius(m.radius).Padding(0, 4, 0, 8).
 			Label(i18n.T("跳到书签 ") + title).Tooltip(title).KeepFocus().Cursor(ui.CursorPointer)
 		hovered := row.Hovered()
 		if hovered {
 			row.Background(t.Text.Alpha(.05))
 		}
-		row.ContextMenu(func(m *ui.Menu) {
-			if m.Item(i18n.T("重命名…")).Chosen() {
+		row.PopoverMenu(func(m *ui.Menu) {
+			if GlassMenuItem(m, iconPencil, i18n.T("重命名…")).Chosen() {
 				b.renaming, b.name, b.focused = id, b.marks[id], false
 			}
-			if m.Item(i18n.T("移除书签")).Chosen() {
+			if GlassDangerMenuItem(m, iconTrash, i18n.T("移除书签")).Chosen() {
 				b.toggle(id)
 			}
-		})
+		}, GlassPopoverMenuOptions(c.Theme(), e.page))
 		removed := false
 		row.Children(func() {
 			ui.Row(c).Grow(1).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -443,7 +695,7 @@ func (e *Editor) bookmarkSection(c *ui.Context) {
 					ui.Box(c.Key("bookmark-formula:" + id)).Height(height).MinWidth(0).Shrink(1).Grow(1).
 						Draw(func(p *ui.Painter, r ui.Rect) { e.paintBookmarkFormula(p, r, *formula, t) })
 				} else {
-					ui.Text(c, title).FontSize(14).TextColor(t.Text.Alpha(.72)).SingleLine().MinWidth(0).Shrink(1).Grow(1)
+					ui.Text(c, title).FontSize(m.fontSize).TextColor(t.Text.Alpha(.72)).SingleLine().MinWidth(0).Shrink(1).Grow(1)
 				}
 				if hovered {
 					x := ui.ButtonBase(c.Key("outline-bookmark-remove:"+id)).Size(20, 20).Radius(4).Center().

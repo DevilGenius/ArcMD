@@ -16,6 +16,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/plugin"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
+	"github.com/Ciao1019/ArcMD/internal/wiki"
 )
 
 type pendingImage struct {
@@ -97,7 +98,7 @@ func invokeImageHostUpload(ctx context.Context, inst plugin.Instance, item pendi
 // image-host plugin without writing anything inside the Space folder, and
 // inserts remote image URLs into d (falling back locally only if configured).
 func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
-	if d == nil || d.loadErr != nil || d.source || d.ed.ReadOnly || len(items) == 0 {
+	if d == nil || d.loadErr != nil || d.activeRichEditor() == nil || d.ed.ReadOnly || len(items) == 0 {
 		return
 	}
 	p, cfg := a.activeImageHost()
@@ -142,7 +143,7 @@ func (a *App) uploadImagesViaHost(d *document, items []pendingImage, at int) {
 	}
 
 	apply := func(results []uploadImageResult) {
-		if d.closed.Load() || d.loadErr != nil || d.source || d.ed.ReadOnly || a.residentDocument(d.space.ID, d.rel) != d {
+		if d.closed.Load() || d.loadErr != nil || d.activeRichEditor() == nil || d.ed.ReadOnly || a.residentDocument(d.space.ID, d.rel) != d {
 			return
 		}
 		var blocks []*model.Block
@@ -237,23 +238,23 @@ func (a *App) uploadCurrentDocumentImages(p *plugin.Installed) {
 	}
 	var items []localItem
 	seen := map[string]bool{}
-	for _, leaf := range d.ed.Doc.Leaves() {
-		if leaf.Block.Kind != "image" {
-			continue
-		}
-		u := strings.TrimSpace(leaf.Block.URL)
-		if u == "" || seen[u] || isRemoteImageURL(u) || strings.HasPrefix(u, "data:") ||
+	addCandidate := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" || seen[u] || isRemoteImageURL(u) || strings.HasPrefix(strings.ToLower(u), "data:") ||
 			editor.IsPDFURL(u) || editor.IsBookURL(u) || vault.IsWhiteboard(u) {
-			continue
+			return
+		}
+		if _, _, isSection := wiki.ParseSectionRef(u); isSection {
+			return
 		}
 		seen[u] = true
 		full, rerr := d.localImage(u)
 		if rerr != nil {
-			continue
+			return
 		}
 		data, ferr := os.ReadFile(full)
 		if ferr != nil || len(data) == 0 {
-			continue
+			return
 		}
 		items = append(items, localItem{
 			url:      u,
@@ -261,6 +262,16 @@ func (a *App) uploadCurrentDocumentImages(p *plugin.Installed) {
 			data:     data,
 			name:     filepath.Base(full),
 		})
+	}
+	for _, leaf := range d.ed.Doc.Leaves() {
+		if leaf.Block.Kind == "image" {
+			addCandidate(leaf.Block.URL)
+		}
+		for _, r := range leaf.Block.Runs {
+			if r.IsImage() {
+				addCandidate(r.Image.URL)
+			}
+		}
 	}
 	if len(items) == 0 {
 		msg := i18n.T("当前文档没有需要上传的本地图片。")
@@ -405,6 +416,9 @@ func (a *App) countLocalImageReferences(sp *space.Space, targetEval string) int 
 			if raw == "" || isRemoteImageURL(raw) || strings.HasPrefix(raw, "data:") {
 				return
 			}
+			if _, _, isSection := wiki.ParseSectionRef(raw); isSection {
+				return
+			}
 			if full, err := resolveSpaceImage(sp, rel, raw); err == nil && canonicalPath(full) == targetEval {
 				count++
 			}
@@ -415,6 +429,11 @@ func (a *App) countLocalImageReferences(sp *space.Space, targetEval string) int 
 			for _, b := range blocks {
 				if b.Kind == "image" {
 					checkURL(b.URL)
+				}
+				for _, r := range b.Runs {
+					if r.Image.URL != "" {
+						checkURL(r.Image.URL)
+					}
 				}
 				walk(b.Children)
 			}

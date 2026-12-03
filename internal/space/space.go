@@ -72,9 +72,12 @@ type Space struct {
 	// "modified", newest first (version 8).
 	Sort map[string]string `json:"sort,omitempty"`
 	// AttachmentsDir is the folder the space keeps attachments in, as a
-	// slash-separated path relative to Root (version 10). Empty keeps the
-	// older arrangement: an assets folder beside each document.
+	// slash-separated path relative to Root (version 10). Empty keeps
+	// attachments beside each document (assets/ or <doc>.assets/).
 	AttachmentsDir string `json:"attachmentsDir,omitempty"`
+	// PerDocAssets keeps new attachments in <document>.assets/ beside each
+	// document instead of a shared assets/ folder (version 11).
+	PerDocAssets bool `json:"perDocAssets,omitempty"`
 }
 
 // Sorts are the ways a folder may sort, beside its own order ("").
@@ -119,7 +122,18 @@ func (s *Space) SetAttachmentsDir(dir string) bool {
 		return false
 	}
 	s.AttachmentsDir = clean
+	s.PerDocAssets = false
 	return true
+}
+
+// SetPerDocAssets configures whether new attachments go into a per-document
+// <document>.assets/ folder beside each document. Enabling it clears any
+// space-wide AttachmentsDir.
+func (s *Space) SetPerDocAssets(on bool) {
+	s.PerDocAssets = on
+	if on {
+		s.AttachmentsDir = ""
+	}
 }
 
 // SetSort sets how the folder dir sorts; "" goes back to its own order.
@@ -452,6 +466,9 @@ func (st *State) migrate() {
 		} else {
 			s.AttachmentsDir = ""
 		}
+		if s.AttachmentsDir != "" {
+			s.PerDocAssets = false
+		}
 		for _, rel := range s.Pinned {
 			if !st.IsFavorite(s.ID, rel) {
 				st.Favorites = append(st.Favorites, Favorite{s.ID, rel})
@@ -493,8 +510,10 @@ type State struct {
 // external space and its explicit ExternalFiles collection; older states
 // acquire it on the first external open. Version 10 added
 // Space.AttachmentsDir, the folder new attachments go in; empty means an
-// assets folder beside each document, as before.
-const CurrentVersion = 10
+// assets folder beside each document, as before. Version 11 added
+// Space.PerDocAssets for <document>.assets/ folders beside each document.
+// Version 12 adds the opt-in time gradient; absent in older themes means off.
+const CurrentVersion = 12
 
 // ErrNotFound reports a space ID the state does not have.
 var ErrNotFound = errors.New("space: not found")
@@ -555,6 +574,21 @@ func (st *State) Remove(id string) error {
 	if id == ExternalID {
 		return ErrBuiltIn
 	}
+	return st.remove(id)
+}
+
+// HideExternal removes the built-in external collection after its entries have
+// been cleared. The metadata folder stays on disk, and opening another external
+// file creates the collection again. Unlike Remove, this is the explicit
+// clear-and-hide action the interface offers for the built-in space.
+func (st *State) HideExternal() error {
+	if st.Get(ExternalID) == nil {
+		return ErrNotFound
+	}
+	return st.remove(ExternalID)
+}
+
+func (st *State) remove(id string) error {
 	i := slices.IndexFunc(st.Spaces, func(s *Space) bool { return s.ID == id })
 	if i < 0 {
 		return ErrNotFound

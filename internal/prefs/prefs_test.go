@@ -3,6 +3,7 @@ package prefs
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,6 +26,22 @@ func TestRoundTrip(t *testing.T) {
 	os.WriteFile(s.Path, []byte(`{"version": 9}`), 0o644)
 	if _, err := s.Load(); err == nil {
 		t.Error("newer version accepted")
+	}
+}
+
+func TestMinimapDefaultAndRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.Minimap {
+		t.Fatalf("minimap default = %v, %v", p.Minimap, err)
+	}
+	p.Minimap = true
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	q, err := s.Load()
+	if err != nil || !q.Minimap {
+		t.Fatalf("minimap did not round-trip: %v, %v", q.Minimap, err)
 	}
 }
 
@@ -230,6 +247,60 @@ func TestSidebarDensityRoundTrip(t *testing.T) {
 	}
 }
 
+func TestOutlinePrefsRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.EffectiveOutlineWidth() != DefaultOutlineWidth || p.OutlineDensity != "" || p.OutlineOnRight() {
+		t.Fatalf("unexpected defaults: %+v width=%v right=%v", p, p.EffectiveOutlineWidth(), p.OutlineOnRight())
+	}
+
+	p.OutlineDensity = "compact"
+	p.OutlinePosition = "right"
+	p.OutlineWidth = 196.4
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Load()
+	if err != nil || got.OutlineDensity != "compact" || !got.OutlineOnRight() || got.OutlineWidth != 196 || got.EffectiveOutlineWidth() != 196 {
+		t.Fatalf("round-trip mismatch: %+v err=%v", got, err)
+	}
+
+	// Default width omits outlineWidth on save; out-of-range values clamp or fall back.
+	got.OutlineWidth = DefaultOutlineWidth
+	got.OutlineDensity = "huge"
+	got.OutlinePosition = "top"
+	if err := s.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "outlineWidth") || strings.Contains(string(data), "outlineDensity") || strings.Contains(string(data), "outlinePosition") {
+		t.Fatalf("expected default outline prefs omitted from json, got:\n%s", data)
+	}
+
+	got.OutlineWidth = 80
+	if err := s.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	clamped, err := s.Load()
+	if err != nil || clamped.EffectiveOutlineWidth() != MinOutlineWidth {
+		t.Fatalf("min clamp failed: %+v err=%v", clamped, err)
+	}
+	clamped.OutlineWidth = 900
+	if err := s.Save(clamped); err != nil {
+		t.Fatal(err)
+	}
+	clamped, err = s.Load()
+	if err != nil || clamped.EffectiveOutlineWidth() != MaxOutlineWidth {
+		t.Fatalf("max clamp failed: %+v err=%v", clamped, err)
+	}
+}
+
 func TestNoDefaultTitleAndToolbarItemsNormalize(t *testing.T) {
 	if len(ValidToolbarItems) != 23 {
 		t.Fatalf("ValidToolbarItems len = %d; want 23", len(ValidToolbarItems))
@@ -321,5 +392,95 @@ func TestPaperPresetRoundTripAndNormalize(t *testing.T) {
 	got, err := s.Load()
 	if err != nil || got.PaperPreset != "" {
 		t.Fatalf("invalid paperPreset should normalize to empty, got %q err=%v", got.PaperPreset, err)
+	}
+}
+
+func TestCopyPlainTextRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.CopyPlainText {
+		t.Fatalf("default CopyPlainText = %v, err=%v; want false", p.CopyPlainText, err)
+	}
+	p.CopyPlainText = true
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s.Load()
+	if err != nil || !loaded.CopyPlainText {
+		t.Fatalf("loaded CopyPlainText = %v, err=%v; want true", loaded.CopyPlainText, err)
+	}
+	loaded.CopyPlainText = false
+	if err := s.Save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stringContains(string(raw), "copyPlainText") {
+		t.Fatalf("false CopyPlainText should be omitted from json: %s", raw)
+	}
+}
+
+func TestSpacesDirRoundTripAndNormalize(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	custom := filepath.Join(t.TempDir(), "my-spaces")
+	p := &Prefs{SpacesDir: "  " + custom + string(filepath.Separator) + "  "}
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s.Load()
+	if err != nil || loaded.SpacesDir != filepath.Clean(custom) {
+		t.Fatalf("loaded SpacesDir = %q, err = %v; want %q", loaded.SpacesDir, err, filepath.Clean(custom))
+	}
+
+	// Relative paths are rejected during normalization.
+	if err := os.WriteFile(s.Path, []byte(`{"version":1,"spacesDir":"relative/spaces"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sanitized, err := s.Load()
+	if err != nil || sanitized.SpacesDir != "" {
+		t.Fatalf("relative SpacesDir should normalize to empty, got %q err=%v", sanitized.SpacesDir, err)
+	}
+}
+
+func TestLineEndingNormalizeAndRoundTrip(t *testing.T) {
+	s := Store{Path: filepath.Join(t.TempDir(), "prefs.json")}
+	p, err := s.Load()
+	if err != nil || p.LineEnding != "" {
+		t.Fatalf("default LineEnding = %q, err=%v; want empty", p.LineEnding, err)
+	}
+
+	for _, val := range []string{"lf", "crlf"} {
+		p.LineEnding = val
+		if err := s.Save(p); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Load()
+		if err != nil || got.LineEnding != val {
+			t.Fatalf("roundtrip LineEnding = %q, err=%v; want %q", got.LineEnding, err, val)
+		}
+	}
+
+	// Default auto mode should be omitted from JSON.
+	p.LineEnding = ""
+	if err := s.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stringContains(string(raw), "lineEnding") {
+		t.Fatalf("empty LineEnding should be omitted from json: %s", raw)
+	}
+
+	// Unknown values fall back to auto ("").
+	if err := os.WriteFile(s.Path, []byte(`{"version":1,"lineEnding":"cr"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sanitized, err := s.Load()
+	if err != nil || sanitized.LineEnding != "" {
+		t.Fatalf("invalid LineEnding should normalize to empty, got %q err=%v", sanitized.LineEnding, err)
 	}
 }

@@ -535,9 +535,8 @@ func (a *App) updateWindowView(c *ui.Context) {
 	if !u.window {
 		return
 	}
-	t := c.Theme()
 	open := true
-	ui.Modal(c.Key("updater"), &open, func() {
+	a.spaceModal(c, "updater", &open, func(t *ui.Theme) {
 		ui.Column(c.Key("updater-body")).Width(270).AlignItems(ui.Center).Padding(20, 0, 26, 0).Children(func() {
 			ui.Box(c.Key("updater-heart")).Size(84, 78).Draw(func(p *ui.Painter, r ui.Rect) {
 				paintUpdateHeart(p, ui.Rect{X: r.X + 10, Y: r.Y + 10, W: r.W - 20, H: r.H - 20}, t.Accent, 0)
@@ -611,7 +610,7 @@ func (a *App) updateWindowView(c *ui.Context) {
 					a.closeUpdateWindow()
 				}
 			case phaseDisabled:
-				status(i18n.T("这个版本无法自动更新：开发版本，或安装在无法写入的位置。可以从 GitHub 下载新版本。"))
+				status(a.updateDisableReason().WindowMessage())
 				if updaterButtonView(c, i18n.T("前往下载页面"), false) {
 					a.closeUpdateWindow()
 					a.openUpdatePage(update.ReleaseURL(""))

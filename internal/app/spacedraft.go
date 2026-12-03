@@ -13,21 +13,23 @@ import (
 // spaceNameField occupies the title's original bounds. Enter or blur
 // commits a nonempty name; Escape restores the saved name.
 func (a *App) spaceNameField(c *ui.Context, f *spaceForm) {
-	in := ui.TextInput(c.Key("space-name"), &f.name).Grow(1).MinWidth(0).Height(30).
+	in, menuOpen := a.textInputMenu(c.Key("space-name"), &f.name)
+	in.Grow(1).MinWidth(0).Height(30).
 		Margin(0, 0, 0, 5).Padding(2, 0).FontSize(13).FontWeight(600).Radius(5).
 		Background(field(c.Theme())).Border(0, ui.Transparent).AutoFocus().Label(i18n.T("空间名称"))
 	if !f.focused {
 		in.SetTextSelection(0, utf8.RuneCountInString(f.name))
 	}
+	focused := in.Focused() || menuOpen
 	switch {
-	case c.Shortcut(0, ui.KeyEscape):
+	case !menuOpen && c.Shortcut(0, ui.KeyEscape):
 		a.cancelSpaceForm()
-	case in.Submitted():
+	case !menuOpen && in.Submitted():
 		a.submitSpace()
-	case f.focused && !in.Focused():
+	case f.focused && !focused:
 		a.finishSpaceEdit()
 	}
-	f.focused = in.Focused()
+	f.focused = focused
 }
 
 // spaceDraft fills the sidebar while a new space is made, as Arc's
@@ -89,7 +91,7 @@ func (a *App) spaceDraft(c *ui.Context, f *spaceForm) {
 			}
 			a.iconPicker(c, f, icon)
 
-			name := ui.TextInput(c.Key("space-name"), &f.name).Grow(1).MinWidth(0).Height(fieldH).Padding(0, 2).FontSize(13).
+			name := a.textInput(c.Key("space-name"), &f.name).Grow(1).MinWidth(0).Height(fieldH).Padding(0, 2).FontSize(13).
 				Placeholder(i18n.T("空间名称")).Label(i18n.T("名称")).AutoFocus().Background(ui.Transparent).Border(0, ui.Transparent)
 			if name.Submitted() {
 				a.submitSpace()
@@ -99,15 +101,16 @@ func (a *App) spaceDraft(c *ui.Context, f *spaceForm) {
 		tile(ui.Row(c.Key("draft-folder-row")), false).Padding(0, 5, 0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, i18n.T("文件夹")).FontSize(13).TextColor(t.Text).Shrink(0)
 			ui.Spacer(c)
-			pill := ui.Row(c.Key("draft-folder")).Height(fieldH - 12).MinWidth(0).Shrink(1).PaddingX(12).Gap(6).Radius(8).
+			pill := ui.Row(c.Key("draft-folder")).Height(fieldH - 12).MinWidth(0).Shrink(1).PaddingX(10).Gap(5).Radius(8).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable().Role(ui.RoleButton).
-				Label(i18n.T("选择文件夹…")).Tooltip(root).Background(hoverFill(t))
+				Label(i18n.T("选择文件夹…")).Tooltip(shortPath(root) + " · " + i18n.T("点击更改或选择已有文件夹")).Background(hoverFill(t))
 			if pill.Hovered() {
 				pill.Background(hoverFill(t).Mix(t.Text, 0.08))
 			}
 			pill.Children(func() {
 				ui.Icon(c, iconFolder).FontSize(13).TextColor(t.Accent).Shrink(0)
 				ui.Text(c, filepath.Base(root)).FontSize(12).TextColor(t.Text).SingleLine().Shrink(1).MinWidth(0)
+				ui.Icon(c, iconChevronsUpDown).FontSize(11).TextColor(t.TextMuted).Shrink(0)
 			})
 			if pill.Clicked() {
 				a.chooseFolder()

@@ -10,6 +10,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/editor"
 	"github.com/Ciao1019/ArcMD/internal/i18n"
 	"github.com/Ciao1019/ArcMD/internal/pdfdoc"
+	"github.com/Ciao1019/ArcMD/internal/prefs"
 	"github.com/Ciao1019/ArcMD/internal/whiteboard"
 	"github.com/egoist/mygo/ui"
 )
@@ -92,10 +93,29 @@ func (a *App) toggleTypewriter() {
 	a.savePrefs()
 }
 
-// setOutline opens or collapses the outline left of the page, in every
+// toggleMinimap shows or hides the document overview strip at the editor's
+// right edge.
+func (a *App) toggleMinimap() {
+	a.prefs.Minimap = !a.prefs.Minimap
+	a.savePrefs()
+}
+
+// setOutline opens or collapses the outline beside the page, in every
 // document.
 func (a *App) setOutline(open bool) {
 	a.prefs.OutlineClosed = !open
+	a.savePrefs()
+}
+
+func (a *App) setOutlineWidth(width float32) {
+	w := prefs.NormalizeOutlineWidth(width)
+	if w == prefs.DefaultOutlineWidth {
+		w = 0
+	}
+	if a.prefs.OutlineWidth == w {
+		return
+	}
+	a.prefs.OutlineWidth = w
 	a.savePrefs()
 }
 
@@ -197,7 +217,7 @@ func (a *App) focusView(c *ui.Context) {
 			if a.doc == nil || a.doc.loadErr != nil {
 				ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
 					ui.Text(c, i18n.T("专注模式下没有可编辑的文档。")).TextColor(c.Theme().TextMuted)
-					if ui.Button(c.Key("focus-leave"), i18n.T("退出专注模式")).Clicked() {
+					if a.button(c, "focus-leave", i18n.T("退出专注模式"), sbtnSecondary, false).Clicked() {
 						a.toggleFocus()
 					}
 				})
@@ -280,6 +300,7 @@ func (a *App) editorOptionsFor(c *ui.Context, width float32, focus bool, d *docu
 		FullWidth:             a.prefs.FullWidth(),
 		NoAutoPair:            a.prefs.NoAutoPair,
 		AutoSpace:             a.prefs.AutoSpace,
+		CopyPlainText:         a.prefs.CopyPlainText,
 		CodeNoWrap:            a.prefs.CodeNoWrap,
 		CodeMaxHeight:         a.prefs.CodeMaxHeight,
 		ImageMaxHeight:        a.prefs.ImageMaxHeight,
@@ -287,12 +308,18 @@ func (a *App) editorOptionsFor(c *ui.Context, width float32, focus bool, d *docu
 		Resizing:              a.splitResizing || a.qa.resizing || a.dockSliding,
 		Width:                 width,
 		Theme:                 c.Theme(),
-		Page:                  a.pageStyle(a.paperDark),
+		Page:                  a.pageStyleFor(d, a.paperDark),
 		OnCustomizeToolbar:    a.openCustomToolbar,
 		Attach:                func() { run(a.pickImages) },
 		DropFiles:             func(paths []string, at int) { run(func() { a.handleEditorFileDrop(paths, at) }) },
 		PasteImage:            func(data []byte) { run(func() { a.pasteImage(data) }) },
 		LoadImage:             func(url string) editor.ImageResource { return a.imageResourceFor(d, url) },
+		ProbeImage:            func(url string) editor.ImageResource { return a.probeImageResourceFor(d, url) },
+		TrimImages:            d.trimImages,
+		LoadRawImage:          d.rawImage,
+		LoadNoteSection:       func(ref string) (editor.NoteSection, error) { return a.loadNoteSectionFor(d, ref) },
+		OpenNoteSection:       func(ref string) { a.openNoteSectionFrom(d, ref) },
+		RevealNoteSection:     func(ref string) { a.revealNoteSectionFrom(d, ref) },
 		ReplaceImage:          func(id, url string) { a.pickReplacementImage(d, id, url) },
 		RevealImage:           func(url string) { a.revealImage(d, url) },
 		CropImage:             func(id, url string, r image.Rectangle) { a.cropImage(d, id, url, r) },
@@ -301,6 +328,7 @@ func (a *App) editorOptionsFor(c *ui.Context, width float32, focus bool, d *docu
 		OpenTag:               func(tag string) { run(func() { a.openTag(tag) }) },
 		PreviewWiki:           func(name string) editor.WikiPreview { return a.previewWikiFor(d, name) },
 		WikiSuggest:           func(typed string) []editor.WikiItem { return a.wikiSuggestFor(d, typed) },
+		WikiHeadingSuggest:    func(target, typed string) []editor.WikiItem { return a.wikiHeadingsFor(d, target, typed) },
 		Footer:                func(c *ui.Context) { a.pageFooterFor(c, d) },
 		Typewriter:            a.prefs.Typewriter,
 		DrawAnnotations:       a.prefs.DrawAnnotations,
@@ -309,6 +337,11 @@ func (a *App) editorOptionsFor(c *ui.Context, width float32, focus bool, d *docu
 		Bindings:              a.editorBindings(),
 		Outline:               !a.prefs.OutlineClosed,
 		SetOutline:            a.setOutline,
+		OutlineWidth:          a.prefs.EffectiveOutlineWidth(),
+		SetOutlineWidth:       a.setOutlineWidth,
+		OutlineDensity:        a.prefs.OutlineDensity,
+		OutlineRight:          a.prefs.OutlineOnRight(),
+		Minimap:               a.prefs.Minimap,
 		Bookmarks:             a.marksOf(d),
 		LoadWhiteboard:        func(url string) (*whiteboard.Scene, uint64, error) { return a.loadWhiteboardFor(d, url) },
 		CreateWhiteboard:      func(scene *whiteboard.Scene) (string, error) { return a.createWhiteboardAssetFor(d, scene) },

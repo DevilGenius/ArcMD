@@ -37,6 +37,10 @@ func makeRunsStamp(runs []document.Run) runsStamp {
 		r := &runs[i]
 		lo = fnvMixStyle(lo, r.Style)
 		lo = fnvMixString(lo, r.Text)
+		if !r.Image.IsZero() {
+			lo = fnvMixInlineImage(lo, r.Image)
+			hi ^= fnvMixInlineImage(hi, r.Image)
+		}
 		hi = (hi^uint64(len(r.Text)))*prime2 + uint64(i+1)
 		if r.Style != (document.Style{}) {
 			hi ^= fnvMixStyle(hi, r.Style)
@@ -261,7 +265,7 @@ func (e *Editor) cachedTableNaturalWidths(b *document.Block, padX float32) cache
 				lineW += estimateSegmentAdvance(txt[cur:tk.start], fontSize)
 				a, z := document.Len(txt[:tk.start]), document.Len(txt[:tk.end])
 				if tk.note == "" && tokenAllowed(cell, a, z) {
-					if box, err := tex.LayoutInline(tk.source, fontSize*1.1, e.measureMath); err == nil {
+					if box, err := tex.LayoutInline(tk.source, fontSize*1.1, e.mathMeasurer()); err == nil {
 						mw := box.W + 8
 						lineW += mw
 						lineMathW += mw
@@ -468,6 +472,9 @@ func (e *Editor) tableSpan(b *document.Block, pageW, bodyW float32) (x, w float3
 }
 
 func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, winTop, winBottom float32, leafOf func(string) document.Leaf, cellTop *float32, header *bool, blockLayout func(*document.Block, float32, float32, float32) float32) float32 {
+	if len(b.Children) == 0 || b.Children[0] == nil || len(b.Children[0].Children) == 0 {
+		return 0
+	}
 	z := e.zoomFactor()
 	padX, padY, minRow, extra := float32(14)*z, float32(7)*z, float32(42)*z, float32(4)*z
 	if e.mapTablePreview {
@@ -523,7 +530,11 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 			var cells []decoration
 			for ri, tr := range b.Children {
 				for ci, cell := range tr.Children {
-					if covered[cell] {
+					if ci >= cols || covered[cell] {
+						continue
+					}
+					leaf := leafOf(cell.ID)
+					if leaf.Block == nil {
 						continue
 					}
 					spanCols, spanRows := document.Span(cell)
@@ -531,7 +542,7 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 					rect := ui.Rect{X: colEdges[ci], Y: rowEdges[ri], W: colEdges[ci+spanCols] - colEdges[ci], H: rowEdges[ri+spanRows] - rowEdges[ri]}
 					e.rows = append(e.rows, row{
 						leafRevision: e.Revision(),
-						leaf:         leafOf(cell.ID),
+						leaf:         leaf,
 						rect:         rect,
 						x:            colEdges[ci] + padX,
 						y:            rect.Y + padY,
@@ -566,7 +577,7 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 		*header = ri == 0
 		*cellTop = rowTop
 		for ci, cell := range tr.Children {
-			if covered[cell] {
+			if ci >= cols || covered[cell] {
 				continue
 			}
 			spanCols, spanRows := document.Span(cell)
@@ -574,6 +585,9 @@ func (e *Editor) layoutTable(b *document.Block, x, y, w float32, canDefer bool, 
 			cw := colEdges[ci+spanCols] - colEdges[ci]
 			index := len(e.rows)
 			h := blockLayout(cell, colEdges[ci]+padX, 0, max(24, cw-2*padX)) + extra
+			if len(e.rows) <= index {
+				continue
+			}
 			spots = append(spots, placed{index, ri, ci, spanRows, spanCols, h, cell})
 			if spanRows == 1 {
 				heights[ri] = max(heights[ri], h)
@@ -651,7 +665,7 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		baseH := []float32{26, 22, 20, 18, 16, 16}[level-1]
 		m.font.Size = baseH * z
 		m.font.LineHeight = []float32{36.4, 30.8, 28, 25.2, 26, 26}[level-1] / baseH
-		m.font.Weight = e.headingWeight()
+		m.font.Weight = e.page.HeadingFontWeight()
 		m.top = []float32{26, 22, 20, 18, 18, 16}[level-1] * z
 		m.bottom = []float32{10, 8, 8, 8, 8, 8}[level-1] * z
 		if len(e.Doc.Blocks) > 0 && e.Doc.Blocks[0].ID == b.ID {
@@ -667,7 +681,11 @@ func (e *Editor) blockMetrics(b *document.Block, w float32, header bool) blockMe
 		m.gap = 8 * z
 		m.left, m.right, m.top, m.bottom = 20*z, 20*z, 16*z, 16*z+m.gap
 		if b.Kind == "code" {
-			m.left, m.top, m.bottom = max(float32(44), 60*z), 40, 26*z+m.gap
+			if isNormalCodeBlock(b) {
+				m.left, m.right, m.top, m.bottom = max(float32(48), 56*z), 18*z, 48*z, 14*z+m.gap
+			} else {
+				m.left, m.top, m.bottom = max(float32(44), 60*z), 40, 26*z+m.gap
+			}
 		} else if b.Kind == "raw" && isHTMLCommentBlock(b.Text()) {
 			m.top = 34
 		}
@@ -720,6 +738,10 @@ func (e *Editor) blockSpans(b *document.Block, font ui.Font, header bool, theme 
 	}
 	var spans []ui.Span
 	for _, run := range b.Runs {
+		if run.IsImage() {
+			spans = append(spans, ui.Span{Text: run.Text})
+			continue
+		}
 		style := run.Style
 		span := ui.Span{Text: run.Text, Italic: style.Italic, Underline: style.Underline, Strikethrough: style.Strike}
 		if style.Script != "" {
@@ -778,7 +800,7 @@ func (e *Editor) blockSpans(b *document.Block, font ui.Font, header bool, theme 
 			span.Color, span.Strikethrough, span.DecorationColor = pg.TaskDone, true, pg.TaskDone
 		}
 		if style.Link == "" {
-			spans = append(spans, e.wikiSpans(span, run, b.Kind, theme)...)
+			spans = append(spans, e.wikiSpans(span, run, b.Kind, font.Size, theme)...)
 			continue
 		}
 		spans = append(spans, span)
@@ -835,6 +857,10 @@ func (e *Editor) recordExactHeight(id string, width, height float32, font ui.Fon
 // or allocating span slices. Exact measurements and unchanged heuristic estimates
 // are reused via heightHints while content, font, and wrap width match.
 func (e *Editor) estimateBlockHeight(b *document.Block, font ui.Font, shapeWidth float32) float32 {
+	if e.isCodeFolded(b) {
+		z := e.zoomFactor()
+		return codeFoldedCardHeight(z) + 8*z
+	}
 	lineH := font.Size * font.LineHeight
 	fHash := fontStamp(font)
 	stamp := makeRunsStamp(b.Runs)
@@ -876,6 +902,26 @@ func (e *Editor) estimateBlockHeight(b *document.Block, font ui.Font, shapeWidth
 	baseMono := font.Family == "monospace"
 	for i := range b.Runs {
 		run := &b.Runs[i]
+		if run.IsImage() {
+			imgW := run.Image.Width
+			if imgW <= 0 {
+				imgW = max(24, font.Size*4)
+			}
+			imgW = min(avail, imgW*e.zoomFactor())
+			if !noWrap && curW+imgW > avail && curW > 0 {
+				lines++
+				curW = imgW
+			} else {
+				curW += imgW
+			}
+			if run.Image.Height > 0 {
+				extraLines := int(math.Ceil(float64(run.Image.Height * e.zoomFactor() / max(1, lineH))))
+				if extraLines > 1 {
+					lines += extraLines - 1
+				}
+			}
+			continue
+		}
 		size := font.Size
 		mono := baseMono || run.Style.Code
 		if run.Style.Code {
@@ -1079,7 +1125,11 @@ func (e *Editor) materializeTable(rowIndex int, owner string, o Options) bool {
 	}
 	leaves := make(map[string]document.Leaf, to-from)
 	for k := from; k < to; k++ {
-		leaf, ok := e.Engine.LeafByID(e.indexedRow(k).leaf.Block.ID)
+		rk := e.indexedRow(k)
+		if rk.leaf.Block == nil {
+			return false
+		}
+		leaf, ok := e.Engine.LeafByID(rk.leaf.Block.ID)
 		if !ok {
 			return false
 		}
@@ -1201,13 +1251,19 @@ func (e *Editor) materializeRows(targets []int, theme *ui.Theme) int {
 		decStart, decEnd := -1, -1
 		if di, hasDec := e.decorationIDs[b.ID]; hasDec {
 			dc := e.indexedDecoration(di)
-			dc.rect.H = newH - m.gap
+			if dc.kind == "block-bg" {
+				dc.rect = blockBackgroundRect(b, r.rect.X, origY, r.rect.W, m.top, m.bottom, newH, m.gap, e.zoomFactor())
+			} else {
+				dc.rect.H = newH - m.gap
+			}
 			if isWhiteboardBlock(b) {
 				dc.boardEditing = r.boardEditing
 				dc.rect = r.boardRect
 			} else if isMermaidBlock(b) {
 				dc.mermaidHidden = r.mermaidHidden
 				dc.mermaidWellOff = wellOff
+			} else if b.Kind == "code" {
+				e.populateCodeDecoration(dc, b, *r)
 			}
 			e.decorationSpace.update(di, dc.rect)
 			decStart, decEnd = di, di+1
@@ -1217,8 +1273,12 @@ func (e *Editor) materializeRows(targets []int, theme *ui.Theme) int {
 		if hi, hasH := e.handleIDs[b.ID]; hasH {
 			hd := e.indexedHandle(hi)
 			prevY := hd.rect.Y
-			caret := cached.layout.Caret(0)
-			hd.rect.Y = r.y + caret.Y + max(caret.H, 20)/2 - 12
+			if r.codeFolded {
+				hd.rect.Y = origY + codeHeaderHeight(e.zoomFactor())/2 - 12
+			} else {
+				caret := cached.layout.Caret(0)
+				hd.rect.Y = r.y + caret.Y + max(caret.H, 20)/2 - 12
+			}
 			handleShift = hd.rect.Y - prevY
 		}
 		dy := newH - origH
@@ -1256,11 +1316,13 @@ func (e *Editor) trimShapeCache(winTop, winBottom float32) {
 			continue
 		}
 		if r.leaf.Block.Kind == "cell" {
-			if tdi, tok := e.decorationIDs[r.leaf.Owner]; tok {
-				td := *e.indexedDecoration(tdi)
-				if td.rect.Y+td.rect.H >= winTop && td.rect.Y <= winBottom {
-					continue
-				}
+			tdi, tok := e.decorationIDs[r.leaf.Owner]
+			if !tok {
+				continue
+			}
+			td := *e.indexedDecoration(tdi)
+			if td.kind != "table" || (td.rect.Y+td.rect.H >= winTop && td.rect.Y <= winBottom) {
+				continue
 			}
 		} else {
 			if r.leaf.Owner != id || !canDeferKind(r.leaf.Block.Kind) {

@@ -24,7 +24,138 @@ const (
 	rowIndent = 16
 	rowGap    = 1
 	rowInset  = 8 // the rows' margin from the sidebar's edges
+
+	sidebarVirtualThreshold = 160
+	sidebarVirtualOverscan  = 480
 )
+
+type sidebarVirtual struct {
+	winTop     float32
+	winBottom  float32
+	curY       float32
+	inColumn   bool
+	skipH      float32
+	skipCount  int
+	spacerSeq  int
+	sectionKey string
+}
+
+func (v *sidebarVirtual) beginSection(key string) {
+	if v == nil {
+		return
+	}
+	v.sectionKey = key
+	v.inColumn = false
+	v.skipH = 0
+	v.skipCount = 0
+	v.spacerSeq = 0
+}
+
+func (v *sidebarVirtual) flush(c *ui.Context) {
+	if v == nil || v.skipCount == 0 {
+		return
+	}
+	h := v.skipH + float32(v.skipCount-1)*rowGap
+	ui.Box(c.Key(fmt.Sprintf("%s-spacer-%d", v.sectionKey, v.spacerSeq))).Height(h)
+	v.spacerSeq++
+	v.skipH = 0
+	v.skipCount = 0
+	v.inColumn = true
+}
+
+func (v *sidebarVirtual) step(c *ui.Context, h float32, mustKeep bool) bool {
+	if v == nil {
+		return true
+	}
+	if v.inColumn || v.skipCount > 0 {
+		v.curY += rowGap
+	}
+	y0 := v.curY
+	v.curY += h
+	if mustKeep || (y0+h >= v.winTop && y0 <= v.winBottom) {
+		v.flush(c)
+		v.inColumn = true
+		return true
+	}
+	v.skipH += h
+	v.skipCount++
+	return false
+}
+
+func (v *sidebarVirtual) noteZeroHeightEmit(c *ui.Context) {
+	if v == nil {
+		return
+	}
+	// Do not flush into the column or add rowGap: a zero-sized absolute drag
+	// source takes no flow space in the column.
+	_ = c
+}
+
+func (a *App) countVisibleSidebarRows(sp *space.Space, pins, nodes []*vault.Node, limit int) int {
+	count := 0
+	var walk func(items []*vault.Node, rootPins bool)
+	walk = func(items []*vault.Node, rootPins bool) {
+		for _, n := range items {
+			if count > limit {
+				return
+			}
+			if rootPins {
+				if sp.PinsCollapsed && !a.holdsOpen(sp, n.Path) {
+					continue
+				}
+			} else if a.hidden(sp, n) {
+				continue
+			}
+			count++
+			if n.Dir {
+				if sp.IsExpanded(n.Path) {
+					if len(n.Children) == 0 {
+						count++
+					} else {
+						walk(n.Children, false)
+					}
+				} else if a.holdsOpen(sp, n.Path) && (a.doc != nil && a.doc.rel != n.Path) {
+					count++
+				}
+			} else if vault.IsDatabase(n.Path) {
+				if mdir := a.managedFolderFor(sp, n); mdir != nil && !sp.IsPinned(mdir.Path) && sp.IsExpanded(mdir.Path) {
+					count += 1 + len(mdir.Children)
+				}
+			}
+		}
+	}
+	walk(pins, true)
+	if count <= limit {
+		walk(nodes, false)
+	}
+	return count
+}
+
+func (a *App) isDraggedSidebarSource(sp *space.Space, rel string, live bool) bool {
+	if a.carried != nil && *a.carried == (dragged{sp.ID, rel}) {
+		return true
+	}
+	if a.carrying != nil && *a.carrying == (dragged{sp.ID, rel}) {
+		return true
+	}
+	return live && a.dragGrab.active && a.dragGrab.space == sp.ID && a.dragGrab.rel == rel
+}
+
+func (a *App) mustKeepSidebarRow(sp *space.Space, n *vault.Node, live bool) bool {
+	if vault.IsDatabase(n.Path) {
+		return true
+	}
+	if a.isDraggedSidebarSource(sp, n.Path, live) {
+		return true
+	}
+	if live && a.dragSettle.active && a.dragSettle.space == sp.ID && a.dragSettle.rel == n.Path {
+		return true
+	}
+	if live && a.renameSpace == sp.ID && a.renaming == n.Path {
+		return true
+	}
+	return false
+}
 
 func (a *App) sidebarDensity() string {
 	if a.prefs == nil {
@@ -85,13 +216,25 @@ func (a *App) sidebar(c *ui.Context, floating bool) {
 	bar := c.TitleBar()
 	// The strip of spaces runs edge to edge, so the sidebar's margins are
 	// its parts' own.
-	col := ui.Column(c.Key("sidebar")).Grow(1).MinHeight(0).Padding(0, 0, 10, 0).Gap(6)
+	col := ui.Column(c.Key("sidebar")).Grow(1).MinHeight(0).Padding(0, 0, 10, 0)
 	// A sideways swipe over the sidebar pages through the spaces.
 	col.HandleInput(a.pagerScroll)
 	col.Children(func() {
 		top := ui.Row(c).Height(max(bar.Height, 46)).PaddingX(10).AlignItems(ui.Center)
 		if !floating {
 			top.PaddingStart(bar.Left).DragWindow()
+		}
+		topFavOver := false
+		if sp != nil && !a.favoritesVisible() {
+			if d, ok := ui.Drop[dragged](top); ok && a.acceptsFavoriteDrop(d) {
+				a.dragGrab.consumed = true
+				a.pinAt(d, 0)
+				a.listDrop = nil
+				a.favStripOver = false
+			}
+			if d, ok := ui.DragOver[dragged](top); ok && a.acceptsFavoriteDrop(d) {
+				topFavOver = true
+			}
 		}
 		top.Children(func() {
 			ui.Spacer(c)
@@ -108,20 +251,31 @@ func (a *App) sidebar(c *ui.Context, floating bool) {
 		}
 		padded := func(key string, fn func()) { ui.Column(c.Key(key)).PaddingX(10).Children(fn) }
 		if f := &a.spaceForm; f.open && f.id == "" {
-			ui.Column(c.Key("space-form-pad")).Grow(1).MinHeight(0).PaddingX(10).Children(func() { a.spaceDraft(c, f) })
+			ui.Column(c.Key("space-form-pad")).Grow(1).MinHeight(0).Margin(6, 0, 6, 0).PaddingX(10).Children(func() { a.spaceDraft(c, f) })
 			padded("foot", func() { a.spaceBar(c) })
 			return
 		}
-		a.favorites(c)
-		a.pagerView(c)
-		a.updateBanner(c)
-		padded("foot", func() { a.spaceBar(c) })
+		favShown := a.favoritesVisible() || topFavOver || a.favStripOver
+		body := ui.Column(c.Key("sidebar-body")).Grow(1).MinHeight(0).Gap(6)
+		if favShown {
+			body.Margin(6, 0, 0, 0)
+		}
+		body.Children(func() {
+			if favShown {
+				a.favorites(c, topFavOver)
+			} else {
+				a.favStripOver = false
+			}
+			a.pagerView(c, favShown)
+			a.updateBanner(c)
+			padded("foot", func() { a.spaceBar(c) })
+		})
 	})
 }
 
 // pagerView is the strip of spaces, each a page as wide as the sidebar, at
 // the place the pager shows; only the pages in view are built.
-func (a *App) pagerView(c *ui.Context) {
+func (a *App) pagerView(c *ui.Context, favShown bool) {
 	box := ui.Column(c.Key("pager")).Grow(1).MinHeight(0).Clip()
 	a.tourMark("swipe", box)
 	b := box.LayoutBounds()
@@ -147,7 +301,7 @@ func (a *App) pagerView(c *ui.Context) {
 				page.Grow(1).MinHeight(0) // the first frame, before the strip's size is known
 			}
 			live := i == active && !moving
-			page.Children(func() { a.spaceColumn(c, s, live, true) })
+			page.Children(func() { a.spaceColumn(c, s, live, true, favShown) })
 		}
 	})
 }
@@ -155,14 +309,18 @@ func (a *App) pagerView(c *ui.Context) {
 // spaceColumn is a space's page: its header, its pinned documents and
 // folders, Cra's line, and the rest of its folders, in its own look. live
 // is the active space at rest, whose rows act; the others show only.
-func (a *App) spaceColumn(c *ui.Context, sp *space.Space, live, header bool) {
+func (a *App) spaceColumn(c *ui.Context, sp *space.Space, live, header, favShown bool) {
 	build := func() {
 		t := c.Theme()
-		// Cra's column: the header 8 DIPs under the favorites, the list
-		// from just under it.
+		// Cra's column: the header 8 DIPs under the favorites when shown, or
+		// aligned flush with the main card's top edge when favorites are hidden.
 		ui.Column(c.Key("column")).Grow(1).MinHeight(0).PaddingX(rowInset).Children(func() {
 			if header {
-				ui.Column(c.Key("header-pad")).Margin(8, 0, 0, 0).Children(func() { a.spaceHeader(c, sp, live) })
+				pad := ui.Column(c.Key("header-pad"))
+				if favShown {
+					pad.Margin(8, 0, 0, 0)
+				}
+				pad.Children(func() { a.spaceHeader(c, sp, live) })
 			}
 			nodes, err := a.treeOf(sp)
 			if sp.IsExternal() {
@@ -192,7 +350,7 @@ func (a *App) spaceColumn(c *ui.Context, sp *space.Space, live, header bool) {
 				over := a.listDrag(c, tree, prev)
 				a.slot, restingPins = a.computeSlot(sp, pins, over)
 				highlight = a.dropSection(a.listDrop)
-				tree.ContextMenu(func(m *ui.Menu) { a.listMenu(m, sp) })
+				a.contextMenu(c, tree, func(m *ui.Menu) { a.listMenu(m, sp) })
 				if tree.FocusWithin() && a.renaming == "" && !c.FocusTakesText() && !a.modalBlocksSidebarKeys() {
 					if tree.Shortcut(ui.Cmd, ui.KeyBackspace) {
 						if group := a.activePickedGroup(); len(group) > 0 {
@@ -211,14 +369,36 @@ func (a *App) spaceColumn(c *ui.Context, sp *space.Space, live, header bool) {
 					}
 				}
 			}
+			var virt *sidebarVirtual
+			if a.countVisibleSidebarRows(sp, pins, nodes, sidebarVirtualThreshold) > sidebarVirtualThreshold {
+				scrollY := a.session(sp.ID).tree.Y
+				viewH := tree.LayoutBounds().H
+				if viewH <= 0 {
+					_, viewH = c.Size()
+				}
+				if viewH <= 0 {
+					viewH = 900
+				}
+				virt = &sidebarVirtual{
+					winTop:    scrollY - sidebarVirtualOverscan,
+					winBottom: scrollY + viewH + sidebarVirtualOverscan,
+				}
+			}
+			rh := a.sidebarRowHeight()
 			tree.Children(func() {
 				if err != nil {
 					ui.Text(c, i18n.T("读取文件夹失败。")+err.Error()).TextColor(t.Danger).FontSize(12).Padding(4, 10)
+					if virt != nil {
+						virt.curY += 28
+					}
 				}
 				// Cra's sections: 3 DIPs on top, the pinned rows (with the
 				// placeholder taking a drag while there are none), the line,
 				// then the rest. The section a drop pins or unpins into lights up.
 				ui.Box(c).Height(3)
+				if virt != nil {
+					virt.curY += 3
+				}
 				// The sections, the line and the rows all move as Cra's list
 				// moves its views: rows coming fade in, rows going fade out
 				// where they were, the rest slide, over 0.22 s.
@@ -230,6 +410,7 @@ func (a *App) spaceColumn(c *ui.Context, sp *space.Space, live, header bool) {
 					a.tourMark("pinned", pinned)
 				}
 				pinned.Children(func() {
+					virt.beginSection("pinned")
 					slotHere := live && a.slot.active && a.slot.parent == pinRoot
 					for i, n := range pins {
 						// Folded, the section keeps only the pin holding the
@@ -238,38 +419,58 @@ func (a *App) spaceColumn(c *ui.Context, sp *space.Space, live, header bool) {
 							continue
 						}
 						if slotHere && !a.slot.emitted && a.slot.index <= i {
+							virt.step(c, rh, true)
 							a.dragSlot(c, 0, pinRoot, a.slot.index, a.slot.self)
 							a.slot.emitted = true
 						}
-						a.nodeRow(c, sp, n, 0, pinRoot, i, live, prev)
+						if a.isDraggedSidebarSource(sp, n.Path, live) {
+							virt.noteZeroHeightEmit(c)
+							a.nodeRowWith(c, sp, n, 0, pinRoot, i, live, prev, virt != nil)
+						} else if virt.step(c, rh, a.mustKeepSidebarRow(sp, n, live)) {
+							a.nodeRowWith(c, sp, n, 0, pinRoot, i, live, prev, virt != nil)
+						}
 						if n.Dir {
-							a.folderContent(c, sp, n, 1, live, prev)
+							a.folderContent(c, sp, n, 1, live, prev, virt)
 						} else if vault.IsDatabase(n.Path) {
 							a.databaseViewTree(c, sp, n, 1, live)
 							if mdir := a.managedFolderFor(sp, n); mdir != nil && !sp.IsPinned(mdir.Path) {
-								a.databaseManagedFolderContent(c, sp, mdir, 1, live, prev)
+								a.databaseManagedFolderContent(c, sp, mdir, 1, live, prev, virt)
 							}
 						}
 					}
 					if slotHere && !a.slot.emitted {
+						virt.step(c, rh, true)
 						a.dragSlot(c, 0, pinRoot, a.slot.index, a.slot.self)
 						a.slot.emitted = true
 					}
 					if live && a.listDragging && restingPins == 0 && !(a.slot.active && a.slot.parent == pinRoot) {
+						virt.step(c, rh, true)
 						a.pinPlaceholder(c, highlight == sectionPinned)
 					}
+					virt.flush(c)
 				})
 				today := a.showsAny(sp, nodes) || live && a.slot.active && a.slot.parent != pinRoot
 				a.divider(c, live, today)
+				if virt != nil && today {
+					virt.curY += 18
+				}
 				rest := ui.Column(c.Key("today")).Gap(rowGap).Radius(10).Transition(sectionMove)
 				if highlight == sectionToday {
 					rest.Background(hoverFill(t))
 				}
 				rest.Children(func() {
+					virt.beginSection("today")
 					if live {
 						a.splitSidebarRow(c, sp)
+						if virt != nil {
+							if s := a.session(sp.ID).split; s != nil && len(s.panes) >= 2 {
+								virt.curY += rh + 6
+								virt.inColumn = true
+							}
+						}
 					}
-					a.nodes(c, sp, nodes, 0, "", live, prev)
+					a.nodes(c, sp, nodes, 0, "", live, prev, virt)
+					virt.flush(c)
 					if err == nil && live {
 						a.newDocRow(c)
 					}
@@ -495,7 +696,7 @@ func (a *App) spaceHeader(c *ui.Context, sp *space.Space, live bool) {
 			more.Opacity(0)
 		}
 		if live {
-			more.Menu(func(m *ui.Menu) { a.listMenu(m, sp) })
+			a.menuButton(c, more, func(m *ui.Menu) { a.listMenu(m, sp) })
 		}
 		addLabel, addTip := i18n.T("快速新建"), i18n.T("新建文档、数据库或白板")
 		if sp.IsExternal() {
@@ -518,7 +719,7 @@ func (a *App) spaceHeader(c *ui.Context, sp *space.Space, live bool) {
 	if !live {
 		return
 	}
-	h.ContextMenu(func(m *ui.Menu) { a.listMenu(m, sp) })
+	a.contextMenu(c, h, func(m *ui.Menu) { a.listMenu(m, sp) })
 	if f := &a.spaceForm; f.open && f.id == sp.ID && f.edit == "theme" {
 		a.themeCard(c, f, h)
 	}
@@ -558,27 +759,35 @@ func (a *App) dropZone(e ui.Element, dir string) bool {
 // nodes builds the rows of folders and documents of the folder parent, the
 // open folders' children under them. What is pinned or a favorite shows
 // there alone: it has no row here.
-func (a *App) nodes(c *ui.Context, sp *space.Space, nodes []*vault.Node, depth int, parent string, live bool, prev []rowFrame) {
+func (a *App) nodes(c *ui.Context, sp *space.Space, nodes []*vault.Node, depth int, parent string, live bool, prev []rowFrame, virt *sidebarVirtual) {
+	rh := a.sidebarRowHeight()
 	slotHere := live && a.slot.active && a.slot.parent == parent
 	for i, n := range nodes {
 		if a.hidden(sp, n) {
 			continue
 		}
 		if slotHere && !a.slot.emitted && a.slot.index <= i {
+			virt.step(c, rh, true)
 			a.dragSlot(c, depth, parent, a.slot.index, a.slot.self)
 			a.slot.emitted = true
 		}
-		a.nodeRow(c, sp, n, depth, parent, i, live, prev)
+		if a.isDraggedSidebarSource(sp, n.Path, live) {
+			virt.noteZeroHeightEmit(c)
+			a.nodeRowWith(c, sp, n, depth, parent, i, live, prev, virt != nil)
+		} else if virt.step(c, rh, a.mustKeepSidebarRow(sp, n, live)) {
+			a.nodeRowWith(c, sp, n, depth, parent, i, live, prev, virt != nil)
+		}
 		if n.Dir {
-			a.folderContent(c, sp, n, depth+1, live, prev)
+			a.folderContent(c, sp, n, depth+1, live, prev, virt)
 		} else if vault.IsDatabase(n.Path) {
 			a.databaseViewTree(c, sp, n, depth+1, live)
 			if mdir := a.managedFolderFor(sp, n); mdir != nil && !sp.IsPinned(mdir.Path) {
-				a.databaseManagedFolderContent(c, sp, mdir, depth+1, live, prev)
+				a.databaseManagedFolderContent(c, sp, mdir, depth+1, live, prev, virt)
 			}
 		}
 	}
 	if slotHere && !a.slot.emitted {
+		virt.step(c, rh, true)
 		a.dragSlot(c, depth, parent, a.slot.index, a.slot.self)
 		a.slot.emitted = true
 	}
@@ -604,14 +813,15 @@ func (a *App) holdsOpen(sp *space.Space, rel string) bool {
 // when collapsed it peeks only the active open record (Arc FolderPeek); when
 // expanded it shows a collapsible header row so the user can fold the raw data
 // files away in one click without collapsing the database's views.
-func (a *App) databaseManagedFolderContent(c *ui.Context, sp *space.Space, mdir *vault.Node, depth int, live bool, prev []rowFrame) {
+func (a *App) databaseManagedFolderContent(c *ui.Context, sp *space.Space, mdir *vault.Node, depth int, live bool, prev []rowFrame, virt *sidebarVirtual) {
 	if mdir == nil || sp.IsPinned(mdir.Path) {
 		return
 	}
 	if !sp.IsExpanded(mdir.Path) {
-		a.folderContent(c, sp, mdir, depth, live, prev)
+		a.folderContent(c, sp, mdir, depth, live, prev, virt)
 		return
 	}
+	virt.step(c, 30, true)
 	t := c.Theme()
 	indent := float32(depth * rowIndent)
 	count := docCount(mdir)
@@ -634,15 +844,15 @@ func (a *App) databaseManagedFolderContent(c *ui.Context, sp *space.Space, mdir 
 		sp.SetExpanded(mdir.Path, false)
 		a.saveState()
 	}
-	a.folderBody(c, sp, mdir, depth+1, live, prev)
+	a.folderBody(c, sp, mdir, depth+1, live, prev, virt)
 }
 
 // folderContent is what a folder shows under its row: open, its rows; closed,
 // the open document when it holds it, one level in, as Arc keeps the open
 // tab of a closed folder in sight.
-func (a *App) folderContent(c *ui.Context, sp *space.Space, n *vault.Node, depth int, live bool, prev []rowFrame) {
+func (a *App) folderContent(c *ui.Context, sp *space.Space, n *vault.Node, depth int, live bool, prev []rowFrame, virt *sidebarVirtual) {
 	if sp.IsExpanded(n.Path) {
-		a.folderBody(c, sp, n, depth, live, prev)
+		a.folderBody(c, sp, n, depth, live, prev, virt)
 		return
 	}
 	if !a.holdsOpen(sp, n.Path) || a.doc.rel == n.Path {
@@ -665,7 +875,12 @@ func (a *App) folderContent(c *ui.Context, sp *space.Space, n *vault.Node, depth
 			}
 		}
 	}
-	a.nodeRow(c, sp, doc, depth, parent, index, live, prev)
+	if a.isDraggedSidebarSource(sp, doc.Path, live) {
+		virt.noteZeroHeightEmit(c)
+		a.nodeRowWith(c, sp, doc, depth, parent, index, live, prev, virt != nil)
+	} else if virt.step(c, a.sidebarRowHeight(), a.mustKeepSidebarRow(sp, doc, live)) {
+		a.nodeRowWith(c, sp, doc, depth, parent, index, live, prev, virt != nil)
+	}
 }
 
 // columnLook is the look a space's page is drawn in.
@@ -677,19 +892,24 @@ func (a *App) columnLook(sp *space.Space) spaceLook {
 }
 
 // folderBody is an open folder's rows, or a line saying it is empty.
-func (a *App) folderBody(c *ui.Context, sp *space.Space, n *vault.Node, depth int, live bool, prev []rowFrame) {
+func (a *App) folderBody(c *ui.Context, sp *space.Space, n *vault.Node, depth int, live bool, prev []rowFrame, virt *sidebarVirtual) {
 	if !a.showsAny(sp, n.Children) {
 		if live && a.slot.active && a.slot.parent == n.Path && !a.slot.emitted {
+			virt.step(c, a.sidebarRowHeight(), true)
 			a.dragSlot(c, depth, n.Path, a.slot.index, a.slot.self)
 			a.slot.emitted = true
 			return
 		}
-		ui.Text(c.Key("empty:"+n.Path), i18n.T("空文件夹")).FontSize(12).TextColor(c.Theme().TextMuted).
-			PaddingStart(float32(10 + depth*rowIndent + 27)).Height(28).
-			Transition(ui.ElementTransition{Animation: &listAnim, Position: true, Enter: &ui.Motion{Y: -6}, Exit: &ui.Motion{}})
+		if virt.step(c, 28, false) {
+			txt := ui.Text(c.Key("empty:"+n.Path), i18n.T("空文件夹")).FontSize(12).TextColor(c.Theme().TextMuted).
+				PaddingStart(float32(10 + depth*rowIndent + 27)).Height(28)
+			if virt == nil {
+				txt.Transition(ui.ElementTransition{Animation: &listAnim, Position: true, Enter: &ui.Motion{Y: -6}, Exit: &ui.Motion{}})
+			}
+		}
 		return
 	}
-	a.nodes(c, sp, n.Children, depth, n.Path, live, prev)
+	a.nodes(c, sp, n.Children, depth, n.Path, live, prev, virt)
 }
 
 // docCount is how many documents a folder holds, at any depth, as a closed
@@ -711,6 +931,10 @@ func docCount(n *vault.Node) int {
 // dashed slot holds where it will land in the list, into a folder, across
 // the divider to pin or unpin, or onto the favorites.
 func (a *App) nodeRow(c *ui.Context, sp *space.Space, n *vault.Node, depth int, parent string, index int, live bool, prev []rowFrame) {
+	a.nodeRowWith(c, sp, n, depth, parent, index, live, prev, false)
+}
+
+func (a *App) nodeRowWith(c *ui.Context, sp *space.Space, n *vault.Node, depth int, parent string, index int, live bool, prev []rowFrame, virtualized bool) {
 	t := c.Theme()
 	rh, rad, insetY := a.sidebarRowHeight(), a.sidebarRowRadius(), a.sidebarRowInsetY()
 	fontSize, iconSize := a.sidebarRowFontSize(), a.sidebarRowIconSize()
@@ -840,6 +1064,16 @@ func (a *App) nodeRow(c *ui.Context, sp *space.Space, n *vault.Node, depth int, 
 
 	if justLanded {
 		row.Transition(ui.ElementTransition{Colors: true})
+	} else if virtualized {
+		if a.listDragging {
+			row.Transition(ui.ElementTransition{Animation: &listAnim, Position: true})
+		} else if chosen && !a.newDocPulse.IsZero() {
+			row.Transition(ui.ElementTransition{
+				Animation: &listAnim,
+				Position:  true,
+				Enter:     &ui.Motion{Y: -6, Scale: 0.97},
+			})
+		}
 	} else {
 		enter := &ui.Motion{}
 		if depth > 0 {
@@ -1067,12 +1301,12 @@ func (a *App) nodeRow(c *ui.Context, sp *space.Space, n *vault.Node, depth int, 
 	if !live {
 		return
 	}
-	row.ContextMenu(func(m *ui.Menu) {
+	a.contextMenu(c, row, func(m *ui.Menu) {
 		if raw := a.rawGroupFor(sp.ID, n.Path); len(raw) > 1 {
-			a.pickedMenu(m, sp, raw)
+			a.pickedMenu(c, m, sp, raw)
 			return
 		}
-		a.nodeMenu(m, sp, n)
+		a.nodeMenu(c, m, sp, n)
 	})
 	if !renaming && a.renaming == "" && !c.FocusTakesText() && !a.modalBlocksSidebarKeys() {
 		if row.Shortcut(ui.Cmd, ui.KeyC) {
@@ -1113,58 +1347,60 @@ func (a *App) nodeRow(c *ui.Context, sp *space.Space, n *vault.Node, depth int, 
 // it keeps the name, Escape gives up.
 func (a *App) renameField(c *ui.Context) {
 	h := min(float32(26), a.sidebarRowHeight()-4)
-	in := ui.TextInput(c.Key("rename"), &a.newName).Grow(1).MinWidth(0).Height(h).Padding(2, 6).
+	in, menuOpen := a.textInputMenu(c.Key("rename"), &a.newName)
+	in.Grow(1).MinWidth(0).Height(h).Padding(2, 6).
 		TextColor(c.Theme().Text).AutoFocus().Label(i18n.T("名称"))
+	focused := in.Focused() || menuOpen
 	switch {
-	case in.Shortcut(0, ui.KeyEscape), c.Shortcut(0, ui.KeyEscape):
+	case !menuOpen && (in.Shortcut(0, ui.KeyEscape) || c.Shortcut(0, ui.KeyEscape)):
 		a.renaming = ""
 		a.openAfterRename = ""
 		a.flushPendingDupUndo("", "")
-	case in.Submitted():
+	case !menuOpen && in.Submitted():
 		a.commitRename()
-	case a.renameFocused && !in.Focused():
+	case a.renameFocused && !focused:
 		a.finishRename(false)
 	}
-	a.renameFocused = in.Focused()
+	a.renameFocused = focused
 }
 
 // nodeMenu is the context menu of a folder's or document's row, as Cra's
 // tab and folder menus.
-func (a *App) nodeMenu(m *ui.Menu, sp *space.Space, n *vault.Node) {
-	pin := i18n.T("置顶")
+func (a *App) nodeMenu(c *ui.Context, m *ui.Menu, sp *space.Space, n *vault.Node) {
+	pin, pinIcon := i18n.T("置顶"), iconPin
 	if sp.IsPinned(n.Path) {
-		pin = i18n.T("取消置顶")
+		pin, pinIcon = i18n.T("取消置顶"), iconPinOff
 	}
 	if n.Dir {
-		if m.Item(i18n.T("重命名…")).Chosen() {
+		if menuItem(m, iconPencil, i18n.T("重命名…")).Chosen() {
 			a.renameIn(sp, n.Path)
 		}
-		if m.Item(i18n.T("复制")).Shortcut(ui.Cmd, ui.KeyC).Chosen() {
+		if menuItem(m, iconCopy, i18n.T("复制")).Shortcut(ui.Cmd, ui.KeyC).Chosen() {
 			a.copyEntries(sp, []string{n.Path})
 		}
 		if !sp.IsExternal() {
-			if m.Item(i18n.T("创建副本")).Chosen() {
+			if menuItem(m, iconCopyPlus, i18n.T("创建副本")).Chosen() {
 				a.duplicateEntry(sp, n.Path)
 			}
-			if m.Item(a.pasteMenuLabel()).Shortcut(ui.Cmd, ui.KeyV).Disabled(!a.canPasteInto(sp, n.Path)).Chosen() {
+			if menuItem(m, iconClipboard, a.pasteMenuLabel()).Shortcut(ui.Cmd, ui.KeyV).Disabled(!a.canPasteInto(sp, n.Path)).Chosen() {
 				a.pasteInto(sp, n.Path, "")
 			}
 		}
 		m.Separator()
-		if m.Item(i18n.T("新建文档")).Chosen() {
+		if menuItem(m, iconFilePlus, i18n.T("新建文档")).Chosen() {
 			a.newDoc(n.Path)
 		}
-		if a.menuKey(m.Item(i18n.T("新建白板")), "new-board").Chosen() {
+		if a.menuKey(menuItem(m, iconWhiteboard, i18n.T("新建白板")), "new-board").Chosen() {
 			a.newWhiteboard(n.Path)
 		}
-		if a.menuKey(m.Item(i18n.T("新建数据库")), "new-database").Chosen() {
+		if a.menuKey(menuItem(m, iconDatabase, i18n.T("新建数据库")), "new-database").Chosen() {
 			a.newDatabase(n.Path)
 		}
 		a.templateMenu(m, n.Path)
-		if m.Item(i18n.T("在其中新建文件夹")).Chosen() {
+		if menuItem(m, iconFolderPlus, i18n.T("在其中新建文件夹")).Chosen() {
 			a.newFolder(n.Path)
 		}
-		if m.Item(pin).Chosen() {
+		if menuItem(m, pinIcon, pin).Chosen() {
 			a.togglePin(sp, n.Path)
 		}
 		a.sortMenu(m, sp, n.Path)
@@ -1178,9 +1414,9 @@ func (a *App) nodeMenu(m *ui.Menu, sp *space.Space, n *vault.Node) {
 		}
 		if hasTarget && !sp.IsExternal() {
 			m.Separator()
-			m.Submenu(i18n.T("移到文件夹"), func(sub *ui.Menu) {
+			submenuItem(m, iconFolderInput, i18n.T("移到文件夹"), func(sub *ui.Menu) {
 				if parentDir(n.Path) != "" {
-					if sub.Item(i18n.T("根目录")).Chosen() {
+					if menuItem(sub, iconFolder, i18n.T("根目录")).Chosen() {
 						a.placeEntry(n.Path, "", len(a.childrenOf("")))
 					}
 					if len(folders) > 0 {
@@ -1188,7 +1424,7 @@ func (a *App) nodeMenu(m *ui.Menu, sp *space.Space, n *vault.Node) {
 					}
 				}
 				for _, f := range folders {
-					if sub.Item(folderMenuLabel(f.Path)).Disabled(under(f.Path, n.Path) || parentDir(n.Path) == f.Path && !sp.IsPinned(n.Path)).Chosen() {
+					if menuItem(sub, iconFolder, folderMenuLabel(f.Path)).Disabled(under(f.Path, n.Path) || parentDir(n.Path) == f.Path && !sp.IsPinned(n.Path)).Chosen() {
 						if sp.IsPinned(n.Path) {
 							sp.Unpin(n.Path)
 						}
@@ -1198,43 +1434,43 @@ func (a *App) nodeMenu(m *ui.Menu, sp *space.Space, n *vault.Node) {
 			})
 		}
 	} else {
-		if m.Item(i18n.T("在分屏中打开")).Disabled(a.doc == nil && a.split == nil).Chosen() {
+		if menuItem(m, iconColumns2, i18n.T("在分屏中打开")).Disabled(a.doc == nil && a.split == nil).Chosen() {
 			a.openSplit(sp, n.Path, false, false)
 		}
-		if m.Item(i18n.T("在新窗口中打开")).Chosen() {
+		if menuItem(m, iconAppWindow, i18n.T("在新窗口中打开")).Chosen() {
 			a.openInWindow(sp, n.Path)
 		}
 		if vault.IsDatabase(n.Path) {
 			a.databaseNodeMenu(m, sp, n)
 		}
 		if inPins(sp, n.Path) && a.isOpen(sp, n.Path) {
-			if m.Item(i18n.T("关闭并保持置顶")).Chosen() {
+			if menuItem(m, iconCircleX, i18n.T("关闭并保持置顶")).Chosen() {
 				a.closeOpen(sp, n.Path)
 			}
 			m.Separator()
 		}
-		if m.Item(pin).Chosen() {
+		if menuItem(m, pinIcon, pin).Chosen() {
 			a.togglePin(sp, n.Path)
 		}
-		fav := i18n.T("添加到收藏")
+		fav, favIcon := i18n.T("添加到收藏"), iconStar
 		if a.state.IsFavorite(sp.ID, n.Path) {
-			fav = i18n.T("从收藏中移除")
+			fav, favIcon = i18n.T("从收藏中移除"), iconStarOff
 		}
-		if m.Item(fav).Chosen() {
+		if menuItem(m, favIcon, fav).Chosen() {
 			a.toggleFavorite(sp, n.Path)
 		}
 		m.Separator()
-		if m.Item(i18n.T("重命名…")).Chosen() {
+		if menuItem(m, iconPencil, i18n.T("重命名…")).Chosen() {
 			a.renameIn(sp, n.Path)
 		}
-		if m.Item(i18n.T("复制")).Shortcut(ui.Cmd, ui.KeyC).Chosen() {
+		if menuItem(m, iconCopy, i18n.T("复制")).Shortcut(ui.Cmd, ui.KeyC).Chosen() {
 			a.copyEntries(sp, []string{n.Path})
 		}
 		if !sp.IsExternal() {
-			if m.Item(i18n.T("创建副本")).Chosen() {
+			if menuItem(m, iconCopyPlus, i18n.T("创建副本")).Chosen() {
 				a.duplicateEntry(sp, n.Path)
 			}
-			if m.Item(a.pasteMenuLabel()).Shortcut(ui.Cmd, ui.KeyV).Disabled(!a.canPasteInto(sp, parentDir(n.Path))).Chosen() {
+			if menuItem(m, iconClipboard, a.pasteMenuLabel()).Shortcut(ui.Cmd, ui.KeyV).Disabled(!a.canPasteInto(sp, parentDir(n.Path))).Chosen() {
 				a.pasteInto(sp, parentDir(n.Path), n.Path)
 			}
 		}
@@ -1242,19 +1478,20 @@ func (a *App) nodeMenu(m *ui.Menu, sp *space.Space, n *vault.Node) {
 		if sp.IsExternal() {
 			a.spacesMenu(m, sp, n.Path)
 			m.Separator()
-			if m.Item(i18n.T("在访达中显示")).Chosen() {
+			a.copyPathMenuItems(c, m, sp, []string{n.Path})
+			if menuItem(m, iconFolderOpen, i18n.RevealInFileManager()).Chosen() {
 				a.revealIn(sp, n.Path)
 			}
-			if m.Item(i18n.T("从外部空间移除")).Chosen() {
+			if menuDangerItem(m, iconTrash, i18n.T("从外部空间移除")).Chosen() {
 				a.forgetExternal(sp, n.Path)
 			}
 			return
 		}
 		folders := collectFolders(a.tree)
 		if len(folders) > 0 || parentDir(n.Path) != "" {
-			m.Submenu(i18n.T("移到文件夹"), func(sub *ui.Menu) {
+			submenuItem(m, iconFolderInput, i18n.T("移到文件夹"), func(sub *ui.Menu) {
 				if parentDir(n.Path) != "" {
-					if sub.Item(i18n.T("根目录")).Chosen() {
+					if menuItem(sub, iconFolder, i18n.T("根目录")).Chosen() {
 						if sp.IsPinned(n.Path) {
 							sp.Unpin(n.Path)
 						}
@@ -1265,7 +1502,7 @@ func (a *App) nodeMenu(m *ui.Menu, sp *space.Space, n *vault.Node) {
 					}
 				}
 				for _, f := range folders {
-					if sub.Item(folderMenuLabel(f.Path)).Disabled(parentDir(n.Path) == f.Path && !sp.IsPinned(n.Path)).Chosen() {
+					if menuItem(sub, iconFolder, folderMenuLabel(f.Path)).Disabled(parentDir(n.Path) == f.Path && !sp.IsPinned(n.Path)).Chosen() {
 						if sp.IsPinned(n.Path) {
 							sp.Unpin(n.Path)
 						}
@@ -1274,16 +1511,17 @@ func (a *App) nodeMenu(m *ui.Menu, sp *space.Space, n *vault.Node) {
 				}
 			})
 		}
-		if m.Item(i18n.T("新建包含此文档的文件夹")).Chosen() {
+		if menuItem(m, iconFolderPlus, i18n.T("新建包含此文档的文件夹")).Chosen() {
 			a.newFolderWith(n.Path)
 		}
 	}
 	a.spacesMenu(m, sp, n.Path)
 	m.Separator()
-	if m.Item(i18n.T("在访达中显示")).Chosen() {
+	a.copyPathMenuItems(c, m, sp, []string{n.Path})
+	if menuItem(m, iconFolderOpen, i18n.RevealInFileManager()).Chosen() {
 		a.revealInFinder(n.Path)
 	}
-	if m.Item(i18n.T("移到废纸篓")).Chosen() {
+	if menuDangerItem(m, iconTrash, i18n.T("移到废纸篓")).Chosen() {
 		a.trash(n.Path)
 	}
 }
@@ -1294,40 +1532,44 @@ func (a *App) listMenu(m *ui.Menu, sp *space.Space) {
 	a.spaceEditMenu(m, sp)
 	m.Separator()
 	if sp.IsExternal() {
-		if m.Item(i18n.T("打开文件…")).Chosen() {
+		if menuItem(m, iconFolderOpen, i18n.T("打开文件…")).Chosen() {
 			a.chooseExternalFiles()
 		}
-		if m.Item(a.externalCleanMenuLabel(sp)).Disabled(len(sp.ExternalFiles) == 0).Chosen() {
+		if menuItem(m, iconBroom, a.externalCleanMenuLabel(sp)).Disabled(len(sp.ExternalFiles) == 0).Chosen() {
 			a.cleanMissingExternal(sp)
 		}
 		a.sortMenu(m, sp, "")
+		m.Separator()
+		if menuDangerItem(m, iconTrash, i18n.T("清空并隐藏外部空间")).Disabled(a.regularSpaceCount() == 0).Chosen() {
+			a.clearAndHideExternal()
+		}
 		return
 	}
-	if m.Item(i18n.T("新建文档")).Shortcut(ui.Cmd, ui.KeyN).Chosen() {
+	if menuItem(m, iconFilePlus, i18n.T("新建文档")).Shortcut(ui.Cmd, ui.KeyN).Chosen() {
 		a.newDoc("")
 	}
-	if a.menuKey(m.Item(i18n.T("新建白板")), "new-board").Chosen() {
+	if a.menuKey(menuItem(m, iconWhiteboard, i18n.T("新建白板")), "new-board").Chosen() {
 		a.newWhiteboard("")
 	}
-	if a.menuKey(m.Item(i18n.T("新建数据库")), "new-database").Chosen() {
+	if a.menuKey(menuItem(m, iconDatabase, i18n.T("新建数据库")), "new-database").Chosen() {
 		a.newDatabase("")
 	}
 	a.templateMenu(m, "")
 	a.sortMenu(m, sp, "")
-	if m.Item(i18n.T("今日笔记")).Shortcut(ui.Cmd|ui.Alt, ui.KeyT).Chosen() {
+	if menuItem(m, iconCalendar, i18n.T("今日笔记")).Shortcut(ui.Cmd|ui.Alt, ui.KeyT).Chosen() {
 		a.openDaily()
 	}
-	if m.Item(i18n.T("新建文件夹")).Shortcut(ui.Cmd|ui.Shift, ui.KeyN).Chosen() {
+	if menuItem(m, iconFolderPlus, i18n.T("新建文件夹")).Shortcut(ui.Cmd|ui.Shift, ui.KeyN).Chosen() {
 		a.newFolder("")
 	}
-	if m.Item(a.pasteMenuLabel()).Shortcut(ui.Cmd, ui.KeyV).Disabled(!a.canPasteInto(sp, "")).Chosen() {
+	if menuItem(m, iconClipboard, a.pasteMenuLabel()).Shortcut(ui.Cmd, ui.KeyV).Disabled(!a.canPasteInto(sp, "")).Chosen() {
 		a.pasteInto(sp, "", "")
 	}
 	m.Separator()
-	if m.Item(i18n.T("在访达中显示")).Chosen() {
+	if menuItem(m, iconFolderOpen, i18n.RevealInFileManager()).Chosen() {
 		revealDir(sp.Root)
 	}
-	if m.Item(i18n.T("最近删除…")).Chosen() {
+	if menuItem(m, iconTrash, i18n.T("最近删除…")).Chosen() {
 		a.openTrash()
 	}
 }
@@ -1336,26 +1578,27 @@ func (a *App) listMenu(m *ui.Menu, sp *space.Space) {
 // the header and the space switcher's context menus, and the folder new
 // attachments go in.
 func (a *App) spaceEditMenu(m *ui.Menu, sp *space.Space) {
-	if m.Item(i18n.T("更改空间图标…")).Chosen() {
+	if menuItem(m, iconSmile, i18n.T("更改空间图标…")).Chosen() {
 		a.editSpaceProperty(sp, "icon")
 	}
-	if m.Item(i18n.T("重命名空间…")).Disabled(sp.IsExternal()).Chosen() {
+	if menuItem(m, iconPencil, i18n.T("重命名空间…")).Disabled(sp.IsExternal()).Chosen() {
 		a.editSpaceProperty(sp, "name")
 	}
-	if m.Item(i18n.T("编辑主题颜色…")).Chosen() {
+	if menuItem(m, iconPalette, i18n.T("编辑主题颜色…")).Chosen() {
 		a.editSpace(sp)
 	}
 	folder := attachmentFolder(sp)
-	label := folder
-	if label == "" {
-		label = i18n.T("文档旁的 assets")
-	}
-	attachments := m.Submenu(i18n.T("附件目录"), func(sub *ui.Menu) {
-		if sub.Item(i18n.T("文档旁的 assets（默认）")).Radio(folder == "").Chosen() {
+	perDoc := perDocAssets(sp)
+	label := attachmentModeLabel(sp)
+	attachments := submenuItem(m, iconPaperclip, i18n.T("附件目录"), func(sub *ui.Menu) {
+		if menuChoiceItem(sub, i18n.T("文档旁的 assets（默认）"), folder == "" && !perDoc).Chosen() {
 			a.setAttachmentsFolder(sp, "")
 		}
+		if menuChoiceItem(sub, i18n.T("文档同名的 .assets"), perDoc).Chosen() {
+			a.setPerDocAssets(sp, true)
+		}
 		sub.Separator()
-		if sub.Item(i18n.T("选择文件夹…")).Chosen() {
+		if menuChoiceItem(sub, i18n.T("选择文件夹…"), false).Chosen() {
 			a.chooseAttachmentsFolder(sp)
 		}
 	})
@@ -1409,19 +1652,25 @@ func (a *App) spaceBar(c *ui.Context) {
 						b.Background(hoverFill(t))
 					}
 					b.Children(func() { a.spaceBarGlyph(c, s.Icon, s.Symbol, s.Name, on, b.Hovered()) })
-					b.ContextMenu(func(m *ui.Menu) {
+					a.contextMenu(c, b, func(m *ui.Menu) {
 						a.spaceEditMenu(m, s)
 						m.Separator()
 						if s.IsExternal() {
-							if m.Item(a.externalCleanMenuLabel(s)).Disabled(len(s.ExternalFiles) == 0).Chosen() {
+							if menuItem(m, iconBroom, a.externalCleanMenuLabel(s)).Disabled(len(s.ExternalFiles) == 0).Chosen() {
 								a.cleanMissingExternal(s)
 							}
-						} else if m.Item(i18n.T("在访达中显示")).Chosen() {
-							revealDir(s.Root)
-						}
-						m.Separator()
-						if m.Item(i18n.T("从 ArcMD 移除")).Disabled(s.IsExternal() || len(a.state.Spaces) < 2).Chosen() {
-							a.removeSpace(s.ID)
+							m.Separator()
+							if menuDangerItem(m, iconTrash, i18n.T("清空并隐藏外部空间")).Disabled(a.regularSpaceCount() == 0).Chosen() {
+								a.clearAndHideExternal()
+							}
+						} else {
+							if menuItem(m, iconFolderOpen, i18n.RevealInFileManager()).Chosen() {
+								revealDir(s.Root)
+							}
+							m.Separator()
+							if menuDangerItem(m, iconTrash, i18n.T("从 ArcMD 移除")).Disabled(a.regularSpaceCount() < 2).Chosen() {
+								a.removeSpace(s.ID)
+							}
 						}
 					})
 					if b.Clicked() {
@@ -1532,9 +1781,9 @@ var sortNames = map[string]string{"": "手动排序", "name": "按名称", "modi
 // sortMenu adds 排序方式 ▸ to a folder's menu: its own order, which
 // dragging leaves, by name, or newest first.
 func (a *App) sortMenu(m *ui.Menu, sp *space.Space, dir string) {
-	m.Submenu(i18n.T("排序方式"), func(sub *ui.Menu) {
+	submenuItem(m, iconArrowUpDown, i18n.T("排序方式"), func(sub *ui.Menu) {
 		for _, mode := range space.Sorts {
-			if sub.Item(i18n.T(sortNames[mode])).Checked(sp.SortOf(dir) == mode).Chosen() {
+			if menuChoiceItem(sub, i18n.T(sortNames[mode]), sp.SortOf(dir) == mode).Chosen() {
 				a.setSort(sp, dir, mode)
 			}
 		}

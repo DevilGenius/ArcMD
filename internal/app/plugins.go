@@ -387,7 +387,7 @@ func (a *App) libraryPlugins(c *ui.Context) {
 		ui.Row(c.Key("plugins-search")).Height(36).Grow(1).MinWidth(0).Radius(10).PaddingX(12).Gap(10).
 			AlignItems(ui.Center).Background(librarySearch(t)).Children(func() {
 			ui.Icon(c, iconSearch).FontSize(14).TextColor(ink.Alpha(0.5))
-			ui.TextInput(c.Key("plugins-query"), &a.pluginsUI.query).Grow(1).MinWidth(0).Height(24).Padding(0).
+			a.textInput(c.Key("plugins-query"), &a.pluginsUI.query).Grow(1).MinWidth(0).Height(24).Padding(0).
 				Placeholder(i18n.T("搜索插件…")).Label(i18n.T("搜索插件")).TextColor(ink.Alpha(0.82)).
 				Background(ui.Transparent).Border(0, ui.Transparent).FontSize(13)
 		})
@@ -628,26 +628,26 @@ func (a *App) installedPluginCard(c *ui.Context, p *plugin.Installed) {
 				ui.Text(c, i18n.T("已停用")).FontSize(12).TextColor(ink.Alpha(0.45))
 			}
 			ui.Spacer(c)
-			iconButton(c, "menu-"+m.ID, iconEllipsis, name+i18n.T(" 的菜单"), i18n.T("更多"), false).Size(28, 28).
-				PopoverMenuButton(func(menu *ui.Menu) {
+			a.menuButton(c, iconButton(c, "menu-"+m.ID, iconEllipsis, name+i18n.T(" 的菜单"), i18n.T("更多"), false).Size(28, 28),
+				func(menu *ui.Menu) {
 					if p.Enabled {
 						for _, pc := range m.Contributes.Commands {
 							cmd := pc
-							if menu.Item(i18n.T(cmd.Title)).Disabled(st.busy).Chosen() {
+							if menuItem(menu, iconPlugins, i18n.T(cmd.Title)).Disabled(st.busy).Chosen() {
 								a.runPluginCommand(p, cmd.ID, nil, false)
 							}
 						}
 						if len(m.Contributes.Settings) > 0 {
-							if menu.Item(i18n.T("设置…")).Chosen() {
+							if menuItem(menu, iconSettings, i18n.T("设置…")).Chosen() {
 								a.openPluginSettings(m.ID)
 							}
 						}
 						menu.Separator()
 					}
-					if menu.Item(i18n.T("在访达中显示")).Chosen() {
+					if menuItem(menu, iconFolderOpen, i18n.RevealInFileManager()).Chosen() {
 						revealDir(p.Dir)
 					}
-					if menu.Item(i18n.T("卸载插件")).Chosen() {
+					if menuDangerItem(menu, iconTrash, i18n.T("卸载插件")).Chosen() {
 						a.uninstallPlugin(m.ID)
 					}
 				})
@@ -1067,7 +1067,7 @@ func (a *App) pluginInstallConfirmView(c *ui.Context) {
 				ui.Text(c, st.err).FontSize(12).TextColor(t.Danger)
 			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if ui.Button(c.Key("cancel"), i18n.T("取消")).Clicked() {
+				if a.button(c, "cancel", i18n.T("取消"), sbtnSecondary, false).Clicked() {
 					*st = pluginInstallState{}
 				}
 				label := i18n.T("安装并启用")
@@ -1077,7 +1077,7 @@ func (a *App) pluginInstallConfirmView(c *ui.Context) {
 						label = i18n.T("正在下载…")
 					}
 				}
-				if ui.PrimaryButton(c.Key("confirm"), label).Disabled(st.downloading).Clicked() {
+				if a.button(c, "confirm", label, sbtnPrimary, st.downloading).Clicked() {
 					a.confirmInstallPlugin()
 				}
 			})
@@ -1170,13 +1170,13 @@ func (a *App) pluginSettingsView(c *ui.Context) {
 					cmd := pc
 					label := i18n.T(shortCommandLabel(m.Name, cmd.Title))
 					if cmd.Primary {
-						if ui.PrimaryButton(c.Key("cmd-"+cmd.ID), label).Disabled(st.busy || !p.Enabled).Clicked() {
+						if a.button(c, "cmd-"+cmd.ID, label, sbtnPrimary, st.busy || !p.Enabled).Clicked() {
 							a.savePendingPluginSecrets()
 							a.savePluginSettings()
 							a.runPluginCommand(p, cmd.ID, nil, false)
 						}
 					} else {
-						if ui.Button(c.Key("cmd-"+cmd.ID), label).Disabled(st.busy || !p.Enabled).Clicked() {
+						if a.button(c, "cmd-"+cmd.ID, label, sbtnSecondary, st.busy || !p.Enabled).Clicked() {
 							a.savePendingPluginSecrets()
 							a.savePluginSettings()
 							a.runPluginCommand(p, cmd.ID, nil, false)
@@ -1184,7 +1184,7 @@ func (a *App) pluginSettingsView(c *ui.Context) {
 					}
 				}
 				ui.Spacer(c)
-				if ui.Button(c.Key("done"), i18n.T("完成")).Clicked() {
+				if a.button(c, "done", i18n.T("完成"), sbtnSecondary, false).Clicked() {
 					a.savePendingPluginSecrets()
 					a.savePluginSettings()
 					ss.open = false
@@ -1289,7 +1289,7 @@ func (a *App) pluginSettingRow(c *ui.Context, f plugin.SettingField) {
 			})
 			ui.Row(c).MinWidth(0).Gap(8).AlignItems(ui.Center).Children(func() {
 				before := *ptr
-				ui.TextInput(c.Key("in-"+f.ID), ptr).Grow(1).MinWidth(0).
+				a.textInput(c.Key("in-"+f.ID), ptr).Grow(1).MinWidth(0).
 					Placeholder(i18n.T(f.Placeholder)).Label(label)
 				if *ptr != before {
 					a.savePluginSettings()
@@ -1325,18 +1325,18 @@ func (a *App) pluginSettingRow(c *ui.Context, f plugin.SettingField) {
 				if ss.secretSaved[f.ID] {
 					ui.Text(c, i18n.T("已保存")+" ••••"+ss.secretSuffix[f.ID]).
 						TextColor(t.TextMuted).NoWrap().Grow(1)
-					if ui.Button(c.Key("remove-"+f.ID), i18n.T("移除")).Label(i18n.T("移除 ") + label).Clicked() {
+					if a.button(c, "remove-"+f.ID, i18n.T("移除"), sbtnSecondary, false).Label(i18n.T("移除 ") + label).Clicked() {
 						a.removePluginSecret(f.ID)
 					}
 					return
 				}
-				in := ui.TextInput(c.Key("sec-"+f.ID), ptr).Password().Grow(1).MinWidth(0).
+				in := a.glassInput(c, ui.TextInput(c.Key("sec-"+f.ID), ptr).Password()).Grow(1).MinWidth(0).
 					Placeholder(i18n.T(f.Placeholder)).Label(label)
 				if in.Submitted() {
 					a.savePluginSecret(f.ID)
 				}
-				if ui.Button(c.Key("save-"+f.ID), i18n.T("保存")).Label(i18n.T("保存 ") + label).
-					Disabled(strings.TrimSpace(*ptr) == "").Clicked() {
+				if a.button(c, "save-"+f.ID, i18n.T("保存"), sbtnSecondary, strings.TrimSpace(*ptr) == "").Label(i18n.T("保存 ") + label).
+					Clicked() {
 					a.savePluginSecret(f.ID)
 				}
 			})
@@ -1451,7 +1451,7 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 	if !quiet && cmdID == "sync-now" {
 		// Save cleanable edits before a manual sync so local changes go up immediately.
 		for _, d := range a.residentDocuments() {
-			if d.loadErr == nil && d.dirty() && !d.conflict && !d.missing && !d.ed.Composing() && !(d.source && d.sourceComposing) {
+			if d.loadErr == nil && d.dirty() && !d.conflict && !d.missing && !d.ed.Composing() && !d.sourceModeComposing() {
 				a.withDocument(d, func() { _ = d.save() })
 			}
 		}
@@ -1498,7 +1498,7 @@ func (a *App) runPluginCommand(p *plugin.Installed, cmdID string, args map[strin
 		if d.space == nil || d.space.IsExternal() {
 			continue
 		}
-		if d.dirty() || d.saving || d.conflict || d.missing || (!d.isWhiteboard() && !d.isDatabase() && d.ed != nil && (d.ed.Composing() || (d.source && d.sourceComposing))) {
+		if d.dirty() || d.saving || d.conflict || d.missing || (!d.isWhiteboard() && !d.isDatabase() && d.ed != nil && (d.ed.Composing() || d.sourceModeComposing())) {
 			dirty[plugin.SpaceFileKey{SpaceID: d.space.ID, Path: d.rel}] = true
 		}
 	}
