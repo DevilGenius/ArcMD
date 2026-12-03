@@ -114,6 +114,9 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 			}
 			if e.Anchor == e.Caret && len(e.blocks.ids) == 0 && !e.inSideMargin(ev.X, ev.Y) {
 				if at, ok := e.IndexForPoint(ui.Point{X: ev.X, Y: ev.Y}); ok {
+					if e.clickDisplayMath(ev, at) {
+						return false // The normal context menu still owns the click.
+					}
 					e.UnmarkText()
 					e.SetSelection(at, at)
 					e.vertical = false
@@ -148,6 +151,9 @@ func (e *Editor) input(ev ui.InputEvent, read func() string, write func(string),
 		at, ok := e.IndexForPoint(ui.Point{X: ev.X, Y: ev.Y})
 		if !ok {
 			return false
+		}
+		if e.clickDisplayMath(ev, at) {
+			return true
 		}
 		if ev.Mods&ui.Cmd != 0 {
 			if span, ok := e.linkAtPoint(ev.X, ev.Y, false); ok && open != nil && safeLinkURL(span.url) {
@@ -441,20 +447,21 @@ func (e *Editor) key(ev ui.InputEvent, read func() string, write func(string)) b
 		// Escape with nothing open selects the caret's block, as Notion's.
 		return true
 	}
-	// TextInput supplies the space (or an IME commit). Consume its key here
-	// so MyGo does not also interpret Space/Shift+Space as page scrolling;
-	// in read-only mode, page the viewport instead of refusing a space edit.
+	// The focused text client already prevents Space from scrolling. Leave
+	// the key to native text input so it can type a space or commit an IME
+	// candidate. A read-only page handles the key itself to scroll.
 	if key == ui.KeySpace && mods & ^ui.Shift == 0 {
-		if e.ReadOnly {
-			dy := max(e.viewport-40, e.viewport/2)
-			if mods == ui.Shift {
-				dy = -dy
-			}
-			e.scrollGlide = scrollGlideState{}
-			e.outlineState.jump = outlineJump{}
-			e.Scroll.Y = min(e.outlineState.scrollMax, max(0, e.Scroll.Y+dy))
-			e.readOnlySpace = true
+		if !e.ReadOnly {
+			return false
 		}
+		dy := max(e.viewport-40, e.viewport/2)
+		if mods == ui.Shift {
+			dy = -dy
+		}
+		e.scrollGlide = scrollGlideState{}
+		e.outlineState.jump = outlineJump{}
+		e.Scroll.Y = min(e.outlineState.scrollMax, max(0, e.Scroll.Y+dy))
+		e.readOnlySpace = true
 		return true
 	}
 	if _, composing := e.MarkedRange(); composing {
@@ -608,8 +615,15 @@ func (e *Editor) key(ev ui.InputEvent, read func() string, write func(string)) b
 		e.reveal, e.vertical = true, false
 		return true
 	case ui.KeyEnter:
+		if mods == 0 && !e.ReadOnly && e.mathPreviewID != "" {
+			e.mathPreviewID, e.reveal = "", true
+			return true
+		}
 		e.UnmarkText()
 		e.FlushNoteSection()
+		if p, ok := e.pendingImagePair(); ok && e.Anchor == e.Caret && p.end == e.Caret {
+			e.compileTypedImage(p.end + 1)
+		}
 		e.refused = e.refused || e.ReadOnly
 		if !shift && mods == 0 && !e.ReadOnly {
 			if e.consumeMathFenceEnter() || e.exitInlineMath() || e.cellEnter() {
@@ -665,6 +679,7 @@ func (e *Editor) delete(direction int, word, line bool) {
 		e.refused = true
 		return
 	}
+	e.mathPreviewID = ""
 	if direction < 0 && !word && !line && (e.rollbackSmartInput() || e.deletePair()) {
 		return
 	}

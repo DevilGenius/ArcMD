@@ -302,6 +302,9 @@ func (a *App) actions() []action {
 	cmd(i18n.T("切换侧边栏"), a.keyLabel("sidebar"), a.toggleSidebar)
 	cmd(i18n.T("资料库"), a.keyLabel("library"), a.toggleLibrary)
 	cmd(i18n.T("所有空间"), a.keyLabel("overview"), a.toggleOverview)
+	if active != nil && !active.IsExternal() {
+		cmd(i18n.T("空间书桌"), a.keyLabel("space-home"), a.openSpaceHome)
+	}
 	focus := i18n.T("进入专注模式")
 	if a.focus {
 		focus = i18n.T("退出专注模式")
@@ -404,6 +407,11 @@ func (a *App) actions() []action {
 		dim = i18n.T("专注模式下淡化其他段落")
 	}
 	cmd(dim, "", a.toggleDim)
+	minimap := i18n.T("显示文档小地图")
+	if a.prefs.Minimap {
+		minimap = i18n.T("隐藏文档小地图")
+	}
+	cmd(minimap, a.keyLabel("minimap"), a.toggleMinimap)
 	space := i18n.T("开启中英文自动加空格")
 	if a.prefs.AutoSpace {
 		space = i18n.T("关闭中英文自动加空格")
@@ -848,7 +856,6 @@ func (a *App) paletteView(c *ui.Context) {
 	if !p.open {
 		return
 	}
-	t := c.Theme()
 	winW, winH := c.Size()
 	width := min(float32(560), winW-80)
 	var bounds ui.Rect
@@ -856,7 +863,7 @@ func (a *App) paletteView(c *ui.Context) {
 		bounds = p.pane.bounds
 		width = min(width, max(float32(280), bounds.W-64))
 	}
-	panel := ui.Modal(c.Key("palette"), &p.open, func() {
+	panel := a.spaceModal(c, "palette", &p.open, func(t *ui.Theme) {
 		res := a.results()
 		if p.query != p.lastQuery {
 			p.lastQuery, p.index, p.confirm, p.reveal = p.query, 0, "", true

@@ -44,7 +44,11 @@ type Prefs struct {
 	// NoAutosave disables background automatic saving so edits stay in memory
 	// until explicitly saved or confirmed when closing.
 	NoAutosave bool `json:"noAutosave,omitempty"`
-	NoAutoPair bool `json:"noAutoPair,omitempty"`
+	// LineEnding selects the line terminator written to Markdown files:
+	// "" (auto: preserve each existing file's style, defaulting to LF for new files),
+	// "lf" (always \n), or "crlf" (always \r\n).
+	LineEnding string `json:"lineEnding,omitempty"`
+	NoAutoPair bool   `json:"noAutoPair,omitempty"`
 	// NoDefaultTitle starts newly created blank documents with an empty
 	// paragraph instead of a default H1 page title.
 	NoDefaultTitle bool `json:"noDefaultTitle,omitempty"`
@@ -81,6 +85,9 @@ type Prefs struct {
 	OutlineDensity  string  `json:"outlineDensity,omitempty"`
 	OutlinePosition string  `json:"outlinePosition,omitempty"`
 	OutlineWidth    float32 `json:"outlineWidth,omitempty"`
+	// PreferPresetPaper uses the selected swatch's background even when
+	// style.json specifies a paper color. Other style fields still apply.
+	PreferPresetPaper bool `json:"preferPresetPaper,omitempty"`
 	// Typewriter keeps the line being written in the middle of the page.
 	Typewriter bool `json:"typewriter,omitempty"`
 	// DrawAnnotations lets the hand-drawn marks in view draw themselves,
@@ -91,7 +98,10 @@ type Prefs struct {
 	NoDim bool `json:"noDim,omitempty"`
 	// OutlineClosed collapses the outline left of the page, which is open
 	// by default.
-	OutlineClosed      bool `json:"outlineClosed,omitempty"`
+	OutlineClosed bool `json:"outlineClosed,omitempty"`
+	// Minimap shows a scaled overview of the document at the editor's right
+	// edge, with a viewport thumb for navigation.
+	Minimap            bool `json:"minimap,omitempty"`
 	MindMapBothSides   bool `json:"mindMapBothSides,omitempty"`
 	MindMapOpen        bool `json:"mindMapOpen,omitempty"`
 	SourceSplitSwapped bool `json:"sourceSplitSwapped,omitempty"`
@@ -243,6 +253,7 @@ var (
 	SidebarDensities = []string{"compact", "", "comfortable"}
 	OutlineDensities = []string{"compact", "", "comfortable"}
 	OutlinePositions = []string{"", "right"}
+	LineEndings      = []string{"", "lf", "crlf"}
 )
 
 // ValidToolbarItems are the quick-action IDs supported in the customizable
@@ -345,6 +356,9 @@ func (p *Prefs) normalize() {
 	}
 	if p.Language != "zh-Hans" && p.Language != "en" {
 		p.Language = ""
+	}
+	if p.LineEnding != "lf" && p.LineEnding != "crlf" {
+		p.LineEnding = ""
 	}
 	if _, ok := fontFamilies[p.Font]; !ok {
 		p.Font = ""

@@ -35,19 +35,64 @@ type mathShape struct {
 	err   error
 }
 
-// watchMath notes the math block the caret is in, which shows its TeX.
+// watchMath keeps the preview selection only while its caret stays on the block.
 func (e *Editor) watchMath() {
+	if e.mathPreviewID != "" {
+		leaf := e.Engine.LeafAt(e.Caret)
+		if leaf.Block.ID != e.mathPreviewID || leaf.Block.Kind != "math" || e.Anchor != leaf.End || e.Caret != leaf.End {
+			e.mathPreviewID = ""
+		}
+	}
 	e.mathEditing = e.activeDisplayMath()
 }
 
 func (e *Editor) activeDisplayMath() string {
-	if !e.focused || e.printing || e.ReadOnly {
+	// A context menu may temporarily take focus from an open source well.
+	if (!e.focused && !(e.ctxMenuOpen && e.mathEditing != "")) || e.printing || e.ReadOnly {
 		return ""
 	}
-	if leaf := e.Engine.LeafAt(e.Caret); leaf.Block.Kind == "math" && e.Anchor >= leaf.Start && e.Anchor <= leaf.End {
+	if leaf := e.Engine.LeafAt(e.Caret); leaf.Block.Kind == "math" && leaf.Block.ID != e.mathPreviewID &&
+		(e.focused || leaf.Block.ID == e.mathEditing) && e.Anchor >= leaf.Start && e.Anchor <= leaf.End {
 		return leaf.Block.ID
 	}
 	return ""
+}
+
+func (e *Editor) clickDisplayMath(ev ui.InputEvent, at int) bool {
+	if e.ReadOnly || e.printing || (ev.Button == 0 && ev.Mods != 0) {
+		return false
+	}
+	r := e.rowAt(at)
+	if r == nil || !r.mathHidden || r.leaf.Block.Kind != "math" {
+		return false
+	}
+	// Nearest-row text hit testing also covers the gap between blocks. That
+	// space is not an activation target for the formula.
+	dx, dy := e.visualOffset(*r)
+	if !r.rect.Contains(ev.X-dx, ev.Y-dy) {
+		return true
+	}
+	id, end := r.leaf.Block.ID, r.leaf.End
+	if ev.Button == 1 {
+		// Route the normal menu to the formula without activating its source
+		// or counting the press as a left-click selection.
+		e.mathPreviewSelected = e.mathPreviewID == id && e.mathPreviewSelected
+		e.mathPreviewID = id
+		e.SetSelection(end, end)
+		e.vertical = false
+		return true
+	}
+	open := ev.Clicks >= 2 || (e.focused && e.mathPreviewID == id && e.mathPreviewSelected)
+	e.mathPreviewID, e.mathPreviewSelected = id, !open
+	if open {
+		e.mathPreviewID = ""
+	}
+	e.SetSelection(end, end)
+	e.RequestFocus, e.reveal = true, open
+	e.dragging, e.vertical = false, false
+	e.outlineState.jump = outlineJump{}
+	e.markPop = markPopover{}
+	return true
 }
 
 // exitDisplayMath jumps out of a display math block onto the block below (or
@@ -301,12 +346,12 @@ func (e *Editor) paintFormulaScaled(p *ui.Painter, box tex.Box, x, y, scale floa
 	if scale <= 0 {
 		return
 	}
-	drawRule := func(rx, ry, w, h float32) {
-		sh := h * scale
-		if h > 0 && scale < 1 {
-			sh = max(min(h, 0.85), sh)
+	hairline := func(v float32) float32 {
+		sv := v * scale
+		if v > 0 && scale < 1 {
+			return max(min(v, 0.85), sv)
 		}
-		p.Fill(ui.Rect{X: x + rx*scale, Y: y + ry*scale, W: w * scale, H: sh}, t.Text, 0)
+		return sv
 	}
 	for _, op := range box.Ops {
 		switch op.Kind {
@@ -318,9 +363,21 @@ func (e *Editor) paintFormulaScaled(p *ui.Painter, box tex.Box, x, y, scale floa
 			}
 			p.TextLayout(glyph.layout, x+op.X*scale, y+op.Y*scale-glyph.baseline, color)
 		case "rule":
-			drawRule(op.X, op.Y, op.W, op.H)
-		case "dash-h", "dash-v":
-			op.DashRects(drawRule)
+			w, h := op.W*scale, op.H*scale
+			if op.H > op.W {
+				w = hairline(op.W)
+			} else {
+				h = hairline(op.H)
+			}
+			p.Fill(ui.Rect{X: x + op.X*scale, Y: y + op.Y*scale, W: w, H: h}, t.Text, 0)
+		case "dash-h":
+			op.DashRects(func(rx, ry, w, h float32) {
+				p.Fill(ui.Rect{X: x + rx*scale, Y: y + ry*scale, W: w * scale, H: hairline(h)}, t.Text, 0)
+			})
+		case "dash-v":
+			op.DashRects(func(rx, ry, w, h float32) {
+				p.Fill(ui.Rect{X: x + rx*scale, Y: y + ry*scale, W: hairline(w), H: h * scale}, t.Text, 0)
+			})
 		case "frame":
 			p.Stroke(ui.Rect{X: x + op.X*scale, Y: y + op.Y*scale, W: op.W * scale, H: op.H * scale}, t.Text, 0, op.Width*scale)
 		case "outline":
